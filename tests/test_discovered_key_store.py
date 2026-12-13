@@ -35,7 +35,30 @@ def test_fresh_direct_sync_bootstraps_verified_keys_without_reading_raw():
     assert "temperature_characteristic" in keys
     assert "single_blood_sugar" in keys
     assert "blood_sugar" not in keys
-    assert len(keys) == 22
+    for normal_key in (
+        "high_heart_rate",
+        "low_heart_rate",
+        "dynamic",
+        "body_momentum",
+        "watch_daytime_sleep",
+        "light_sensitivity_value",
+        "single_heart_rate",
+        "single_spo2",
+        "single_stress",
+        "watch_night_sleep",
+        "max_heart_rate",
+        "min_heart_rate",
+    ):
+        assert normal_key in keys
+    for special_key in (
+        "sleep_animal",
+        "sleep_diary",
+        "sleep_wake_circle",
+        "mc_ecg",
+        "mc_blood_pressure",
+    ):
+        assert special_key not in keys
+    assert len(keys) == 34
 
 
 def test_first_state_write_patches_then_inserts_without_raw_write():

@@ -9,13 +9,43 @@ from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .cycle_prediction import _parse_cycles, predict_xiaomi_cycle
+from .algo_curse import DEFAULT_ALGO_CURSE_MAX_AGE_DAYS, load_algo_curse_file
+from .cycle_prediction import (
+    TEMPERATURE_WINDOW_DAYS,
+    _parse_cycles,
+    predict_xiaomi_cycle,
+)
 from .mcp_bundle import HealthBundleService
 from .mcp_coverage import classify_coverage, ranges_cover_window
 from .mcp_health_data import METRIC_SOURCES
+from .special_health import SPECIAL_KEYS
 
 
-MORNING_METRICS = tuple(sorted(set(METRIC_SOURCES) - {"sleep", "menstruation"}))
+# Keep morning report queries scoped to the curated daily core:
+# - sleep and menstruation are top-level sections;
+# - extended heart-rate/sleep/single-point metrics would duplicate core totals;
+# - SPECIAL_KEYS (sleep_diary, sleep_animal, sleep_wake_circle, mc_ecg,
+#   mc_blood_pressure) avoid extra queries and sensitive diary/medical exposure.
+MORNING_EXCLUDED_ORDINARY_METRICS = frozenset({
+    "body_momentum",
+    "dynamic",
+    "high_heart_rate",
+    "light_sensitivity_value",
+    "low_heart_rate",
+    "max_heart_rate",
+    "min_heart_rate",
+    "single_heart_rate",
+    "single_spo2",
+    "single_stress",
+    "watch_daytime_sleep",
+    "watch_night_sleep",
+})
+MORNING_EXCLUDED_METRICS = (
+    frozenset({"sleep", "menstruation"})
+    | SPECIAL_KEYS
+    | MORNING_EXCLUDED_ORDINARY_METRICS
+)
+MORNING_METRICS = tuple(sorted(set(METRIC_SOURCES) - MORNING_EXCLUDED_METRICS))
 ZERO_EVENT_METRICS = frozenset({
     "abnormal_heart_beat",
     "intensity",
@@ -64,8 +94,9 @@ def _cycle_history(
     records: Sequence[Mapping[str, Any]],
     *,
     as_of: date,
+    timezone: ZoneInfo = ZoneInfo("Asia/Shanghai"),
 ) -> dict[str, Any]:
-    starts, durations = _parse_cycles(records)
+    starts, durations = _parse_cycles(records, tz=timezone)
     intervals = [(right, (right - left).days) for left, right in pairwise(starts)]
 
     def summarize(cutoff: date | None) -> dict[str, Any]:
@@ -78,7 +109,7 @@ def _cycle_history(
         selected_boundaries = [
             row
             for row in records
-            if (day := _parse_local_day(row.get("start_at"), ZoneInfo("Asia/Shanghai")))
+            if (day := _parse_local_day(row.get("start_at"), timezone))
             is not None
             and (cutoff is None or day >= cutoff)
             and day <= as_of
@@ -128,9 +159,73 @@ def _trend_scalar(metric: str, summary: Mapping[str, Any]) -> tuple[str, float] 
 
 
 class MorningHealthService:
-    def __init__(self, reader: Any, timezone: ZoneInfo) -> None:
+    def __init__(
+        self,
+        reader: Any,
+        timezone: ZoneInfo,
+        *,
+        algo_curse_file: str | None = None,
+        algo_curse_max_age_days: int = DEFAULT_ALGO_CURSE_MAX_AGE_DAYS,
+    ) -> None:
         self.reader = reader
         self.timezone = timezone
+        self.algo_curse_file = algo_curse_file
+        self.algo_curse_max_age_days = algo_curse_max_age_days
+
+    def _query_records(self, metric: str, *, start_at: str, end_at: str) -> list[dict[str, Any]]:
+        payload = self.reader.query_all(metric, start_at=start_at, end_at=end_at)
+        rows = payload.get("records") if isinstance(payload, dict) else []
+        return [dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+    def build_cycle(
+        self,
+        as_of: date,
+        *,
+        menstruation_end_at: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        cycle_start = datetime.combine(date(1970, 1, 1), time.min, tzinfo=self.timezone).isoformat()
+        as_of_end = datetime.combine(as_of, time.max, tzinfo=self.timezone).isoformat()
+        cycle_end = menstruation_end_at or as_of_end
+
+        menstrual_records = self._query_records(
+            "menstruation",
+            start_at=cycle_start,
+            end_at=cycle_end,
+        )
+        menstruation_coverage = self._coverage("menstruation", cycle_start, cycle_end)
+
+        temp_start = datetime.combine(
+            as_of - timedelta(days=TEMPERATURE_WINDOW_DAYS - 1),
+            time.min,
+            tzinfo=self.timezone,
+        ).isoformat()
+        temp_trend_records = self._query_records(
+            "temperature_trend",
+            start_at=temp_start,
+            end_at=as_of_end,
+        )
+        temp_char_records = self._query_records(
+            "temperature_characteristic",
+            start_at=temp_start,
+            end_at=as_of_end,
+        )
+
+        algo_curse_load = load_algo_curse_file(self.algo_curse_file)
+        cycle = predict_xiaomi_cycle(
+            menstrual_records,
+            as_of=as_of,
+            algo_curse_load=algo_curse_load,
+            algo_curse_max_age_days=self.algo_curse_max_age_days,
+            temperature_trend_records=temp_trend_records,
+            temperature_characteristic_records=temp_char_records,
+            timezone=self.timezone,
+        )
+        cycle["history"] = _cycle_history(
+            menstrual_records,
+            as_of=as_of,
+            timezone=self.timezone,
+        )
+        return cycle, menstruation_coverage
 
     def _coverage(self, metric: str, start_at: str, end_at: str) -> dict[str, Any]:
         local = self.reader.coverage(metric, start_at=start_at, end_at=end_at)
@@ -307,22 +402,12 @@ class MorningHealthService:
             if trend is not None:
                 trends[metric] = trend
 
-        cycle_start = datetime.combine(date(1970, 1, 1), time.min, tzinfo=self.timezone).isoformat()
-        cycle_payload = self.reader.query_all(
-            "menstruation",
-            start_at=cycle_start,
-            end_at=window_end,
-        )
-        cycle_rows = cycle_payload.get("records") if isinstance(cycle_payload, dict) else []
-        menstrual_records = (
-            [dict(row) for row in cycle_rows if isinstance(row, dict)]
-            if isinstance(cycle_rows, list)
-            else []
-        )
-        coverage["menstruation"] = self._coverage("menstruation", cycle_start, window_end)
         as_of = health_date + timedelta(days=1)
-        cycle = predict_xiaomi_cycle(menstrual_records, as_of=as_of)
-        cycle["history"] = _cycle_history(menstrual_records, as_of=as_of)
+        cycle, menstruation_coverage = self.build_cycle(
+            as_of,
+            menstruation_end_at=window_end,
+        )
+        coverage["menstruation"] = menstruation_coverage
 
         return {
             "health": health,

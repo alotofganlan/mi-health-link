@@ -10,10 +10,18 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from mi_health_link.config import load_settings
-from mi_health_link.mcp_health_data import METRIC_SOURCES, NormalizedHealthReader
+from mi_health_link.mcp_health_data import (
+    METRIC_SOURCES,
+    NormalizedHealthReader,
+)
+from mi_health_link.morning_health import MORNING_EXCLUDED_METRICS
 
 
-HEALTH_METRICS = tuple(metric for metric in METRIC_SOURCES if metric != "sleep")
+HEALTH_METRICS = tuple(
+    metric
+    for metric in METRIC_SOURCES
+    if metric not in (MORNING_EXCLUDED_METRICS - {"menstruation"})
+)
 HEALTH_LABELS = {
     "steps": "步数",
     "calories": "活动热量",

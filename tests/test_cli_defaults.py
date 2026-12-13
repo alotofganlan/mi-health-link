@@ -1,6 +1,10 @@
 from mi_health_link.cli import build_parser
 
 
+def test_main_parser_uses_new_command_name():
+    assert build_parser().prog == "mi-health-link"
+
+
 def test_discover_uses_per_key_history_policy_by_default():
     args = build_parser().parse_args(["discover"])
     assert args.backfill_start_time is None

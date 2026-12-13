@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Protocol
+from typing import Any, Callable, Iterable, Iterator, Protocol
 
 import httpx
 
@@ -13,6 +13,17 @@ from .xiaomi import XiaomiResponse
 LATEST_FITNESS_PATH = "/app/v1/data/get_latest_fitness_data"
 HISTORY_FITNESS_PATH = "/app/v1/data/get_fitness_data_by_time"
 DEFAULT_HISTORY_WINDOW_SECONDS = 365 * 24 * 60 * 60
+HIGH_DENSITY_WINDOW_SECONDS = 2 * 24 * 60 * 60
+HIGH_DENSITY_WINDOW_KEYS = frozenset({
+    "body_momentum",
+    "light_sensitivity_value",
+})
+
+
+def _special_health_keys() -> frozenset[str]:
+    from .special_health import SPECIAL_KEYS
+
+    return frozenset(str(key) for key in SPECIAL_KEYS)
 
 
 class DiscoveryError(RuntimeError):
@@ -44,6 +55,7 @@ class DiscoveryStoreLike(Protocol):
 class AutoDiscoveryResult:
     discovered_keys: list[str]
     new_keys: list[str]
+    errors: dict[str, str] = field(default_factory=dict)
 
 
 def extract_latest_keys(response_json: Any | None) -> list[str]:
@@ -113,6 +125,24 @@ class AutoDiscoveryRunner:
     def _emit(self, message: str) -> None:
         self.progress(message)
 
+    def _window_seconds_for_key(self, key: str) -> int:
+        if key in HIGH_DENSITY_WINDOW_KEYS:
+            return min(self.history_window_seconds, HIGH_DENSITY_WINDOW_SECONDS)
+        return self.history_window_seconds
+
+    def _iter_windows(
+        self,
+        key: str,
+        start_time: int,
+        end_time: int,
+    ) -> Iterator[tuple[int, int]]:
+        window_size = self._window_seconds_for_key(key)
+        window_start = start_time
+        while window_start <= end_time:
+            window_end = min(window_start + window_size - 1, end_time)
+            yield window_start, window_end
+            window_start = window_end + 1
+
     def _ingest_items(self, response_json: dict[str, Any]) -> None:
         records = []
         for item in _response_data_items(response_json):
@@ -133,8 +163,9 @@ class AutoDiscoveryRunner:
         self,
         selected_keys: Iterable[str] | None,
     ) -> tuple[set[str], set[str], list[str]]:
-        known = self.store.load_discovered_keys()
-        observed = self.store.load_observed_keys()
+        special_keys = _special_health_keys()
+        known = self.store.load_discovered_keys() - special_keys
+        observed = self.store.load_observed_keys() - special_keys
         bootstrap_keys = sorted(observed - known)
         for key in bootstrap_keys:
             self.store.remember_discovered_key(key)
@@ -150,6 +181,12 @@ class AutoDiscoveryRunner:
             requested_keys = set(active_keys)
         else:
             requested_keys = {str(key) for key in selected_keys if str(key)}
+            forbidden = requested_keys & special_keys
+            if forbidden:
+                raise DiscoveryError(
+                    "Special endpoint keys must not use generic fitness endpoints: "
+                    + ", ".join(sorted(forbidden))
+                )
             unknown = requested_keys - active_keys
             if unknown:
                 raise DiscoveryError(
@@ -166,6 +203,9 @@ class AutoDiscoveryRunner:
         requested_keys: set[str],
         *,
         latest_limit: int,
+        isolate_non_auth_errors: bool = False,
+        isolate_transport_errors: bool = True,
+        errors: dict[str, str] | None = None,
     ) -> set[str]:
         returned_keys: set[str] = set()
         latest_keys = sorted(requested_keys)
@@ -178,23 +218,41 @@ class AutoDiscoveryRunner:
             }
             try:
                 latest = self.client.encrypted_post(LATEST_FITNESS_PATH, latest_payload)
+                latest_json = _require_success(
+                    latest,
+                    f"latest fitness {requested_key}",
+                )
+            except XiaomiAuthExpiredError:
+                raise
             except httpx.TransportError as exc:
+                if not isolate_transport_errors:
+                    raise DiscoveryError(
+                        f"latest fitness {requested_key}: {type(exc).__name__}: {exc}"
+                    ) from exc
+                if errors is not None:
+                    errors[requested_key] = f"{type(exc).__name__}: {exc}"
+                self._emit(
+                    f"[latest {index}/{len(latest_keys)}] failed {requested_key}: "
+                    f"{type(exc).__name__}: {exc}; continuing"
+                )
+                continue
+            except DiscoveryError as exc:
+                if not isolate_non_auth_errors:
+                    raise
+                if errors is not None:
+                    errors[requested_key] = f"{type(exc).__name__}: {exc}"
                 self._emit(
                     f"[latest {index}/{len(latest_keys)}] failed {requested_key}: "
                     f"{type(exc).__name__}: {exc}; continuing"
                 )
                 continue
 
-            latest_json = _require_success(
-                latest,
-                f"latest fitness {requested_key}",
-            )
             self._ingest_items(latest_json)
             returned_keys.update(extract_latest_keys(latest_json))
             self._emit(
                 f"[latest {index}/{len(latest_keys)}] completed {requested_key}"
             )
-        return returned_keys
+        return returned_keys - _special_health_keys()
 
     def run(
         self,
@@ -248,12 +306,17 @@ class AutoDiscoveryRunner:
         if recent_window_seconds <= 0:
             raise ValueError("recent_window_seconds must be positive")
 
+        isolate = selected_keys is None
+        errors: dict[str, str] = {}
         active_keys, requested_keys, bootstrap_keys = self._prepare_requested_keys(
             selected_keys
         )
         returned_keys = self._sync_latest_keys(
             requested_keys,
             latest_limit=latest_limit,
+            isolate_non_auth_errors=isolate,
+            isolate_transport_errors=isolate,
+            errors=errors,
         )
 
         extra_keys = returned_keys - active_keys
@@ -268,8 +331,20 @@ class AutoDiscoveryRunner:
         for index, key in enumerate(recent_keys, start=1):
             self._emit(f"[recent {index}/{len(recent_keys)}] starting {key}")
             try:
-                self._backfill_window(key, start_time, end_time)
-            except httpx.TransportError as exc:
+                for window_start, window_end in self._iter_windows(
+                    key, start_time, end_time
+                ):
+                    self._backfill_window(key, window_start, window_end)
+            except XiaomiAuthExpiredError:
+                raise
+            except (DiscoveryError, httpx.TransportError) as exc:
+                if not isolate:
+                    if isinstance(exc, DiscoveryError):
+                        raise
+                    raise DiscoveryError(
+                        f"recent {key}: {type(exc).__name__}: {exc}"
+                    ) from exc
+                errors[key] = f"{type(exc).__name__}: {exc}"
                 self._emit(
                     f"[recent {index}/{len(recent_keys)}] failed {key}: "
                     f"{type(exc).__name__}: {exc}; continuing"
@@ -282,6 +357,7 @@ class AutoDiscoveryRunner:
         return AutoDiscoveryResult(
             discovered_keys=sorted(active_keys),
             new_keys=new_keys,
+            errors=errors,
         )
 
     def sync_range(
@@ -305,17 +381,13 @@ class AutoDiscoveryRunner:
         window_keys = sorted(requested_keys)
         for index, key in enumerate(window_keys, start=1):
             self._emit(f"[range {index}/{len(window_keys)}] starting {key}")
-            window_start = start_time
-            while window_start <= end_time:
-                window_end = min(
-                    window_start + self.history_window_seconds - 1,
-                    end_time,
-                )
+            for window_start, window_end in self._iter_windows(
+                key, start_time, end_time
+            ):
                 self._backfill_window(key, window_start, window_end)
                 self._emit(
                     f"[range {key}] completed {window_start}..{window_end}"
                 )
-                window_start = window_end + 1
             self._emit(f"[range {index}/{len(window_keys)}] completed {key}")
 
         return AutoDiscoveryResult(
@@ -333,19 +405,14 @@ class AutoDiscoveryRunner:
             self.store.remember_backfilled_key(key)
             return
 
-        while window_start <= end_time:
-            window_end = min(
-                window_start + self.history_window_seconds - 1,
-                end_time,
-            )
-            self._backfill_window(key, window_start, window_end)
-            next_start = window_end + 1
+        for slice_start, slice_end in self._iter_windows(key, window_start, end_time):
+            self._backfill_window(key, slice_start, slice_end)
+            next_start = slice_end + 1
             self.store.remember_backfill_progress(key, next_start)
             self._emit(
-                f"[history {key}] completed {window_start}..{window_end}; "
+                f"[history {key}] completed {slice_start}..{slice_end}; "
                 f"checkpoint={next_start}"
             )
-            window_start = next_start
 
         self.store.remember_backfilled_key(key)
 
@@ -375,10 +442,18 @@ class AutoDiscoveryRunner:
             if not isinstance(result, dict):
                 return
 
-            if not result.get("has_more") or not result.get("next_key"):
+            has_more = bool(result.get("has_more"))
+            if not has_more:
                 return
 
-            candidate = str(result["next_key"])
+            raw_next_key = result.get("next_key")
+            candidate = str(raw_next_key) if raw_next_key is not None else ""
+            if not candidate.strip():
+                raise DiscoveryError(
+                    f"history {key}: has_more=true without next_key "
+                    f"in window {start_time}..{end_time}"
+                )
+
             if candidate in seen_cursors:
                 raise DiscoveryError(f"history {key}: pagination cursor loop")
             seen_cursors.add(candidate)

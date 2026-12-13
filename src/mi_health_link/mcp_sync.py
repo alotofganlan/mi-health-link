@@ -9,12 +9,16 @@ from threading import Lock
 from typing import Callable, Protocol
 from uuid import uuid4
 
-from .auto_discovery import AutoDiscoveryRunner
+from .auto_discovery import AutoDiscoveryRunner, DEFAULT_HISTORY_WINDOW_SECONDS
 from .config import load_credentials, load_settings
 from .diet_sync import DietSyncRunner
 from .mcp_health_data import NormalizedHealthReader
 from .notifications import XIAOMI_AUTH_EXPIRED_MESSAGE, notify_xiaomi_auth_expired
-from .recent_sync import run_recent_sync
+from .recent_sync import (
+    default_sync_special_window,
+    get_special_health_keys,
+    run_recent_sync,
+)
 from .sync_store import DirectSupabaseStore
 from .temperature_store import TemperatureAwareStore
 from .wake_report import check_pending_sleep_report
@@ -25,6 +29,7 @@ from .xiaomi import XiaomiHealthClient
 RECENT_SYNC_WINDOW_SECONDS = 24 * 60 * 60
 SOURCE_RECHECK_DELAY = timedelta(minutes=30)
 _RANGE_PROGRESS_RE = re.compile(r"^\[range [^\]]+\] completed (\d+)\.\.(\d+)$")
+sync_special_window = default_sync_special_window
 
 
 def _should_check_sleep_report(metric: str | None) -> bool:
@@ -123,10 +128,18 @@ def run_sync_now(metric: str | None = None) -> dict[str, object]:
                 health_runner_class=AutoDiscoveryRunner,
                 diet_runner_class=DietSyncRunner,
                 workout_runner_class=WorkoutSyncRunner,
+                special_sync_fn=sync_special_window,
             )
             health_result = sync_result.health
             diet_result = sync_result.diet
             workout_result = sync_result.workout
+            special_result = sync_result.special
+            special_errors = getattr(sync_result, "special_errors", None)
+            health_errors = (
+                getattr(health_result, "errors", None)
+                if health_result is not None
+                else None
+            )
             if metric is not None and metric not in checked_metrics:
                 raise RuntimeError(
                     f"Xiaomi recent sync did not complete for {metric}"
@@ -183,11 +196,16 @@ def run_sync_now(metric: str | None = None) -> dict[str, object]:
         "new_count": len(health_result.new_keys) if health_result is not None else 0,
         "diet": diet_result,
         "workout": workout_result,
+        "special": special_result,
         "source_checked_at": source_checked_at,
         "source_latest_at": source_latest_at,
         "next_recheck_at": next_recheck_at,
         "empty_check_count": empty_check_count,
     }
+    if health_errors:
+        result_payload["health_errors"] = dict(health_errors)
+    if special_errors:
+        result_payload["special_errors"] = dict(special_errors)
     if _should_check_sleep_report(metric):
         result_payload["sleep_report"] = check_pending_sleep_report()
     return result_payload
@@ -267,6 +285,38 @@ def run_backfill_range(
                 "start_at": start_at,
                 "end_at": end_at,
                 **workout_result,
+            }
+
+        if metric in get_special_health_keys():
+            start_ts = int(start.timestamp())
+            end_ts = int(end.timestamp())
+            total_records = 0
+            window_start = start_ts
+            while window_start <= end_ts:
+                window_end = min(
+                    window_start + DEFAULT_HISTORY_WINDOW_SECONDS - 1,
+                    end_ts,
+                )
+                total_records += int(
+                    sync_special_window(
+                        client=client,
+                        store=store,
+                        key=metric,
+                        start_time=window_start,
+                        end_time=window_end,
+                    )
+                )
+                on_progress(
+                    f"[range {metric}] completed {window_start}..{window_end}"
+                )
+                window_start = window_end + 1
+            return {
+                "status": "completed",
+                "kind": "backfill",
+                "metric": metric,
+                "start_at": start_at,
+                "end_at": end_at,
+                "records": total_records,
             }
 
         result = AutoDiscoveryRunner(

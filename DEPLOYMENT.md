@@ -461,9 +461,42 @@ XIAOMI_AUTH_NTFY_TOKEN=
 
 填写 Nightscout URL 和 token，再安装仓库中的 Nightscout service/timer。没有 Nightscout 的用户可以全部留空。
 
+### 经期/排卵原生皮温算法回放（可选）
+
+默认部署已经提供基于历史经期与小米日历规则的周期估计，**无需安装额外依赖或准备 APK**。只有在你希望启用离线原生皮温算法回放（`algo_curse` 缓存）时，才需要执行本节：
+
+1. 安装可选依赖（`unicorn` 与 `pyelftools`）：
+
+```bash
+.venv/bin/pip install -e ".[menstrual-replay]"
+```
+
+2. 自行准备一份合法获取的兼容版本小米运动健康 Android APK（当前按 3.62.0 版本 `lib/arm64-v8a/libmi-algo-menstrual.so` 做只读 SHA-256 校验；本仓库不分发 APK 或任何 `.so` 二进制，也不内置默认 APK 路径），放到 VPS 的受保护目录并设置权限为 `600`。
+3. 在 `.env` 中显式配置路径（未配置时自动跳过原生回放，回退日历规则估计）：
+
+```dotenv
+MI_HEALTH_MENSTRUAL_APK=/path/to/your/mi-fitness.apk
+# 可选；默认写入 ~/.local/state/mi-health-link/algo_curse_replay_cache.json（权限 0600）
+MI_HEALTH_ALGO_CURSE_FILE=
+MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS=7
+```
+
+4. 手工验证一次缓存刷新（配置 `MI_HEALTH_MENSTRUAL_APK` 后，`mi-health-link-auto-sync` 也会在同步体温特征后以非阻塞方式按需刷新）：
+
+```bash
+.venv/bin/python -m mi_health_link.cycle_refresh
+```
+
+使用限制与隐私注意：
+
+- 原生回放运行在无外网、禁用系统调用的离线 ARM64 Unicorn 沙箱中；
+- 当 APK 版本不匹配、皮温特征不足、缓存超过 `MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS` 或记录出现更新周期时，MCP 会自动安全回退到日历估计；
+- `algo_curse` 不包含“已确认排卵”标志，所有周期与排卵日估计仅供健康记录参考，不用于避孕或医疗诊断；
+- 不要将 APK、`.so` 文件或本地 `algo_curse` 缓存提交到 Git。
+
 ### GitHub Actions
 
-现有 workflow 更适合项目维护者在首次部署完成后更新 VPS。第一次安装不要依赖它；先按本文手工完成一遍，确认目录、虚拟环境、`.env` 和 systemd 服务都正确。
+公开仓库只保留不读取任何 Secrets 的测试工作流 `.github/workflows/ci.yml`，用于在 push 和 pull request 上运行完整 `pytest`。公开仓库不包含 VPS 自动部署、凭据探测或 APK 分析工作流；请按本文步骤手工部署或在个人私有环境中自行管理部署脚本。
 
 ## 常见问题
 
@@ -549,6 +582,7 @@ journalctl --user -u mi-health-link-auto-sync.service -n 100 --no-pager
 - 小米 Cookie、`passToken`、`serviceToken`、`ssecurity`；
 - Slack、Nightscout、ntfy token；
 - Automate 中的 `WAKE_PROBE_TOKEN`；
+- `presets.json`、本地 APK / `.so` 原生库与 `algo_curse` 缓存文件；
 - 数据库导出、运行日志和包含个人位置的截图。
 
 完整的数据流和第三方边界见[隐私与安全说明](PRIVACY.md)，已完成功能与已知限制见[项目现状](PROJECT_STATUS.md)。

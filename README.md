@@ -13,6 +13,7 @@
 | 配置手机解锁和位置更新 | [Automate 完整流程](docs/AUTOMATE_FLOW.md) |
 | 让 Slack 自动触发 ChatGPT 晨报 | [Slack 自动触发晨报](docs/SLACK_SETUP.md) |
 | 查看已经完成和仍在设计的功能 | [项目现状](PROJECT_STATUS.md) |
+| 查看各版本公开更新内容 | [变更说明](CHANGELOG.md) |
 | 了解健康数据、位置和第三方服务的隐私边界 | [隐私与安全说明](PRIVACY.md) |
 
 第一次部署建议先按部署指南完成主动查询，确认 ChatGPT 能读取健康数据后，再配置 Automate 和 Slack。
@@ -41,15 +42,23 @@ ChatGPT 中的 Xiaomi Health 应用
 
 - 登录小米账号，并在会话过期后自动刷新；
 - 把小米返回的数据整理成便于查询和比较的健康指标，并在部分同步与诊断流程中保留原始记录；
-- 定期同步睡眠、步数、心率、血氧、压力、锻炼、体重、经期等数据；
-- 在 ChatGPT 中查询某一天的数据，或比较 7 天、30 天和更长时间的趋势；
+- 定期同步并归一化 **41 项健康指标**（本次新增 **17 项**）：覆盖睡眠、步数、心率、静息心率、血氧、压力、体温、锻炼、体重、饮食、经期、血糖，以及 12 项扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`、`body_momentum`、`light_sensitivity_value`）和 5 项独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）；
+- 在 ChatGPT 中查询某一天的数据，或比较 7 天、30 天和更长时间的趋势；17 项新增指标均支持同步和 MCP 按需查询/回填，但默认不注入每日晨报快照，以避免重复统计、高密度数据噪音或暴露睡眠日记与医疗详情；
+- 通过 `get_cycle_summary` 与晨报上下文提供经期/排卵周期汇总，支持日历规则基线估计与可选的离线原生皮温算法回放（`algo_curse`）；
 - 生成包含昨晚睡眠、昨日健康、天气和趋势信息的晨报；
 - 通过 OAuth 限制只有指定的 Supabase 用户能够连接 MCP；
 - 可选接入 Nightscout、手机位置、Automate 和 Slack。
 
 小米在不同地区、设备和账号上返回的字段并不完全相同。小米 App 中显示某项数据，也不代表云端接口一定会返回同样的内容。项目会区分“没有数据”和“同步失败”，避免把接口错误当成零值。
 
-仍在设计或尚未完全支持的内容包括小米日历、训练恢复时间，以及和小米 App 完全一致的经期预测。具体进度见[项目现状](PROJECT_STATUS.md)。
+### 周期估计与可选原生回放的限制
+
+- **仅供健康记录参考**：所有经期、排卵日与易孕期结果（无论来自日历基线还是原生算法回放）均**不用于避孕、医疗诊断或治疗**。
+- **排卵日不代表已确认**：小米 `algo_curse` 数据结构本身不含“已确认 / 回顾 / 预测”区分标志；排卵日早于查询日期（`as_of`）仅表示日期已过去，**不代表已确认排卵**。
+- **周期长度规则与回退**：沿用兼容小米运动健康 3.62.0 的优先级——历史记录满 4 次时由历史经期推算周期/经期长度，不足 4 次时回退云端 `curse` 配置；如果 App 预测开关关闭，输出仅作为本地参考估计。
+- **可选原生回放无默认 APK**：仓库只保留自主实现的离线沙箱回放与缓存校验代码，**不分发任何小米 APK 或原生 `.so` 二进制，也不内置默认 APK 路径**。未配置 `MI_HEALTH_MENSTRUAL_APK` 或未安装可选依赖 `.[menstrual-replay]` 时，系统自动使用日历基线估计；若需启用原生回放，须由用户自行提供合法获取的兼容版本 APK（内置 SHA-256 校验，仅兼容小米运动健康 3.62.0 对应库）。
+
+仍在设计或尚未完全支持的内容包括小米日历和训练恢复时间标准化。具体进度见[项目现状](PROJECT_STATUS.md)，本次更新摘要见[变更说明](CHANGELOG.md)。
 
 ## 部署前需要准备
 
@@ -142,6 +151,18 @@ ChatGPT 能否创建自定义 MCP 应用取决于套餐、工作区角色和管�
 
 这部分涉及两个 HTTP 请求、状态码判断、失败重试和 Slack 事件任务。手机 Flow 见 [Automate 流程说明](docs/AUTOMATE_FLOW.md)，Slack 应用、用户令牌、频道和 ChatGPT 触发任务见 [Slack 自动触发晨报](docs/SLACK_SETUP.md)，服务端判断规则见 [晨报唤醒说明](docs/WAKE_MONITOR.md)。
 
+#### ChatGPT 晨报任务 Prompt
+
+将下面的内容复制到 ChatGPT 的 Slack 任务中：
+
+```text
+监听这个 Slack 频道的新消息。只有消息包含“Xiaomi Health morning report ready”时才继续，否则忽略。
+
+从消息中读取 report_id 和 report_kind，并调用 Xiaomi Health MCP 的 get_morning_context(report_id)。逐项检查返回内容和 data_coverage 后生成中文晨报。已有数据正常分析；partial 或 sync_failed 只表示覆盖可能不完整，不代表所有字段都不存在。不要猜测缺失数据、坐标、天气或健康值，也不要重复等待同一个 report_id 更新。
+
+晨报回复在 ChatGPT 中。不要把完整健康内容重新发送到 Slack；Slack 只保留固定触发语、report_id、report_kind 和标题。
+```
+
 ## 可选：接入 Nightscout 动态血糖
 
 如果欧态动态血糖仪能够把数据发送到你自己的 Nightscout，本项目可以继续转播这些血糖记录。完整链路是：
@@ -182,20 +203,25 @@ Nightscout 在这里是动态血糖仪和本项目之间的数据来源，Supaba
 
 如果只是继续讨论刚刚查到的结果，通常不需要重复调用应用。
 
-## 本地开发和测试
+## 本地开发、依赖和测试
 
-安装开发依赖：
+默认核心安装只需要 `pip install -e .`（不依赖 `unicorn`、`pyelftools` 或 Node.js）：
+
+- **开发与测试依赖**：`.venv/bin/pip install -e ".[dev]"`（`pytest`、`respx`）；
+- **可选原生皮温回放依赖**：`.venv/bin/pip install -e ".[menstrual-replay]"`（`unicorn`、`pyelftools`），仅当你需要使用自备合法小米运动健康 APK 进行离线经期算法回放时安装。
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
-运行测试：
+运行测试（未配置 `MI_HEALTH_MENSTRUAL_APK` 时，依赖真实 APK 的回放测试会自动跳过）：
 
 ```bash
 PYTHON_DOTENV_DISABLED=1 .venv/bin/pytest -q
 ```
+
+公开仓库的 GitHub Actions 仅包含不读取任何 Secrets 的测试工作流（`.github/workflows/ci.yml`），不包含 VPS 部署、凭据探测或 APK 分析工作流。
 
 OAuth 授权页的 JavaScript 已经随 Python 包一起发布，普通部署不需要安装 Node.js。只有修改 `web/oauth-consent.js` 时，才需要使用 Node.js 22 重新打包：
 
@@ -234,17 +260,17 @@ gitleaks dir . --redact
 
 目前还不能通过一个开关完全停止保存所有原始 JSON：睡眠自动触发等旧查询仍会读取 `raw` 中的 `sleep_day`、`sleep_source` 等字段，饮食、锻炼和诊断功能也可能使用原始内容。项目当前没有统一的数据保留期限，也没有一键删除全部数据的命令。停止使用时，最直接的完整删除方式是销毁自己的 Supabase 项目；不要把数据库导出、备份或诊断输出上传到 GitHub。每位使用者都应使用独立的 Supabase 项目，不要和朋友共用同一个数据库。
 
-如果启用天气功能，手机坐标会发送到自己的 VPS，VPS 可能再向 Nominatim 和 Open-Meteo 查询地点与天气。项目不会使用公网 IP 推测位置。准备公开部署或邀请朋友使用前，请先阅读[隐私与安全说明](PRIVACY.md)。
+如果启用天气功能，手机坐标会发送到自己的 VPS，VPS 可能再向 Nominatim 和 Open-Meteo 查询地点与天气。项目不会使用公网 IP 推测位置。新增的 5 项独立端点指标在入库前会剥离账号/设备标识与原始医疗文件下载链接，且不进入晨报快照；可选原生皮温回放在无外网、禁用系统调用的离线 Unicorn 沙箱中运行，本地缓存以 `0600` 权限保存。准备公开部署或邀请朋友使用前，请先阅读[隐私与安全说明](PRIVACY.md)。
 
 ## 相关文档
 
 - [从零部署指南](DEPLOYMENT.md)：Supabase、VPS、OAuth、ChatGPT 和自动晨报的完整步骤；
 - [项目现状](PROJECT_STATUS.md)：已经完成、部分完成和尚未实现的功能；
+- [变更说明](CHANGELOG.md)：公开版本的重要变更记录（41 项指标、周期回放限制与公开 CI 收敛）；
 - [隐私与安全说明](PRIVACY.md)：敏感数据、第三方服务和公开前检查；
 - [Automate 完整流程](docs/AUTOMATE_FLOW.md)：手机端所有 Block 的连接和参数；
 - [Slack 自动触发晨报](docs/SLACK_SETUP.md)：创建 Slack App、获取用户令牌、连接 ChatGPT、测试触发和排错；
 - [晨报唤醒说明](docs/WAKE_MONITOR.md)：解锁检测、位置与晨报生成规则。
-
 
 ## 开源许可证
 

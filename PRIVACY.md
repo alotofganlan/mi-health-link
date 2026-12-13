@@ -18,7 +18,8 @@
 根据启用的功能，系统可能处理：
 
 - 小米账号 ID、设备 ID、serviceToken、ssecurity 和 passToken；
-- 睡眠、心率、血氧、压力、体温、体重、经期、饮食、锻炼和血糖；
+- 睡眠、心率、血氧、压力、体温、体重、经期、饮食、锻炼、血糖，以及新增的扩展心率/单点/动态指标与独立端点记录（睡眠画像、睡眠日记、睡眠节律、ECG/血压摘要）；
+- 可选离线原生皮温回放生成的本地 `algo_curse` 缓存文件；
 - 手机解锁时间、睡眠结束时间和同步时间；
 - 手机位置、地级市、区县、国家和天气；
 - Supabase 用户 ID、OAuth 访问令牌和 MCP 请求；
@@ -31,7 +32,7 @@
 
 | 服务 | 可能收到的数据 | 是否必需 |
 | --- | --- | --- |
-| 小米账号与健康云 | 登录信息、会话 Cookie、设备标识、健康读写请求 | 核心同步必需 |
+| 小米账号与健康云 | 登录信息、会话 Cookie、设备标识、健康读写请求；启用原生回放时还会从官方 `*.fds.api.xiaomi.com` 下载加密皮温特征文件 | 核心同步必需 |
 | Supabase | 归一化健康记录、同步状态、晨报快照、降精度位置、OAuth 身份 | 当前架构必需 |
 | ChatGPT / MCP 客户端 | 用户主动查询的健康数据和晨报上下文 | 使用 AI 分析时必需 |
 | Nominatim | 用于反向地理编码的经纬度 | 可选；启用城市解析时使用 |
@@ -88,6 +89,8 @@ OAuth 页面设置了 no-store、CSP、no-referrer、禁止 iframe 和 MIME 嗅�
 - MCP 服务关闭客户端 IP access log；
 - 唤醒和位置接口不记录 Bearer 令牌、请求头、坐标、城市、设备别名或睡眠明细；
 - 晨报日志只保留处理状态，不记录醒来时间、睡眠分钟数、报告编号或原始记录编号；
+- 新增独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）在归一化入库前会剥离账号/设备标识以及原始医疗波形或文件下载链接，且默认不注入每日晨报快照；
+- 可选原生皮温回放只读校验用户自备合法 APK 内的 `libmi-algo-menstrual.so`（固定 SHA-256），并在无外网、禁止系统调用的 Unicorn ARM64 沙箱中执行；下载皮温特征时仅允许 `https://*.fds.api.xiaomi.com` 主机并临时屏蔽 `httpx`/`httpcore` 调试日志；本地 `algo_curse` 缓存原子写入且权限固定为 `0600`；
 - Slack 的错误文本会尝试隐藏已配置的令牌；
 - Slack 正常只发送 report_id 等触发元数据，健康内容由受保护的 MCP 读取。
 
@@ -128,7 +131,7 @@ OAuth 页面设置了 no-store、CSP、no-referrer、禁止 iframe 和 MIME 嗅�
 - [ ] 选择并添加 LICENSE；未添加许可证前，其他人默认没有明确的复制和修改授权。
 - [ ] 替换或撤销任何曾经出现在截图、终端或聊天中的令牌。
 - [x] Supabase bootstrap 已包含全量建表、RLS 和公开角色权限撤销；仍需在全新项目实际运行验证。
-- [x] 使用私人 VPS secrets 的工作流已改为只允许手工启动。
+- [x] 公开仓库仅保留无 Secrets 的测试 CI（`.github/workflows/ci.yml`），已移除私有 VPS 部署与探测工作流。
 - [ ] 从全新 VPS、全新 Supabase 和全新小米凭据完成一次安装演练。
 - [ ] 确认 README、PROJECT_STATUS.md 和本文与代码一致。
 - [ ] 明确声明本项目不是医疗设备，经期和健康分析不能用于诊断或治疗。

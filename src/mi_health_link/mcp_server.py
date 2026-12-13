@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 import logging
 import os
@@ -29,12 +29,11 @@ from .mcp_coverage import (
     ranges_cover_window,
     successful_range_check_at_or_after,
 )
-from .mcp_health_data import NormalizedHealthReader
+from .mcp_health_data import METRIC_SOURCES, NormalizedHealthReader
 from .mcp_sync import SyncJobManager, get_default_sync_manager
 from .intensity_write import repair_intensity_window
 from .morning_health import MorningHealthService
 from .oauth_consent import oauth_consent_response, oauth_consent_script_response
-from .supabase_store import GENERIC_NORMALIZED_KEYS
 from .wake_context import WakeContextService
 from .wake_endpoints import LocationUpdateService, UnlockProbeService
 from .wake_payloads import parse_location_update_payload, parse_unlock_payload
@@ -47,22 +46,13 @@ logger = logging.getLogger(__name__)
 
 XIAOMI_SYNC_METRICS = tuple(
     sorted(
-        GENERIC_NORMALIZED_KEYS
-        | {
-            "heart_rate",
-            "intensity",
-            "menstruation",
-            "sleep",
-            "spo2",
-            "temperature_characteristic",
-            "weight",
-            "diet",
-            "workout",
-        }
+        metric
+        for metric, source in METRIC_SOURCES.items()
+        if source.source == "xiaomi"
     )
 )
 
-SUPPORTED_METRICS = tuple(sorted(set(XIAOMI_SYNC_METRICS) | {"glucose"}))
+SUPPORTED_METRICS = tuple(sorted(METRIC_SOURCES))
 
 
 class MCPDiagnosticsMiddleware:
@@ -195,7 +185,12 @@ def _default_wake_context_service(settings: MCPSettings) -> WakeContextService:
     return WakeContextService(
         store=WakeStore(url, service_role_key),
         weather=WakeWeather(),
-        health=MorningHealthService(reader=reader, timezone=report_timezone),
+        health=MorningHealthService(
+            reader=reader,
+            timezone=report_timezone,
+            algo_curse_file=settings.algo_curse_file,
+            algo_curse_max_age_days=settings.algo_curse_max_age_days,
+        ),
         timezone_name=timezone_name,
     )
 
@@ -257,6 +252,33 @@ def create_mcp_server(
         """Return one report context without exposing coordinates."""
         service = wake_context_service or _default_wake_context_service(settings)
         return service.get(report_id)
+
+    @mcp.tool()
+    def get_cycle_summary(as_of: str | None = None) -> dict[str, object]:
+        """Return verified Xiaomi cycle/ovulation summary, calendar fallback provenance, and 60-day skin-temperature coverage without downloading FDS files."""
+        timezone_name = os.getenv("WAKE_TIMEZONE", "Asia/Shanghai")
+        report_timezone = ZoneInfo(timezone_name)
+        if as_of is None or not str(as_of).strip():
+            target_date = datetime.now(report_timezone).date()
+        else:
+            try:
+                target_date = date.fromisoformat(str(as_of).strip())
+            except ValueError as exc:
+                raise ValueError("as_of must be an ISO date (YYYY-MM-DD)") from exc
+        reader = health_reader or _default_health_reader(settings)
+        service = MorningHealthService(
+            reader=reader,
+            timezone=report_timezone,
+            algo_curse_file=settings.algo_curse_file,
+            algo_curse_max_age_days=settings.algo_curse_max_age_days,
+        )
+        cycle, menstruation_coverage = service.build_cycle(target_date)
+        return {
+            "as_of": target_date.isoformat(),
+            "timezone": report_timezone.key,
+            **cycle,
+            "menstruation_coverage": menstruation_coverage,
+        }
 
     @mcp.tool()
     def repair_intensity_from_heart_rate(

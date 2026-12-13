@@ -6,6 +6,10 @@ import mi_health_link.auto_sync as auto_sync
 from mi_health_link.auto_discovery import XiaomiAuthExpiredError
 
 
+def test_auto_sync_parser_uses_new_command_name():
+    assert auto_sync.build_parser().prog == "mi-health-link-auto-sync"
+
+
 def test_auto_sync_defaults_to_24_hour_window():
     args = auto_sync.build_parser().parse_args([])
     assert args.recent_window_hours == 24

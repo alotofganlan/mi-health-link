@@ -5,6 +5,12 @@ import os
 
 from dotenv import load_dotenv
 
+from .algo_curse import (
+    DEFAULT_ALGO_CURSE_MAX_AGE_DAYS,
+    resolve_algo_curse_file_env,
+    resolve_algo_curse_max_age_days_env,
+)
+
 
 @dataclass(frozen=True)
 class MCPSettings:
@@ -18,6 +24,8 @@ class MCPSettings:
     supabase_project_url: str
     supabase_publishable_key: str
     supabase_audience: str = "authenticated"
+    algo_curse_file: str | None = None
+    algo_curse_max_age_days: int = DEFAULT_ALGO_CURSE_MAX_AGE_DAYS
 
 
 def _required_env(name: str) -> str:
@@ -59,4 +67,6 @@ def load_mcp_settings() -> MCPSettings:
         supabase_publishable_key=_required_env("SUPABASE_PUBLISHABLE_KEY"),
         supabase_audience=(os.getenv("SUPABASE_AUTH_AUDIENCE") or "authenticated").strip()
         or "authenticated",
+        algo_curse_file=resolve_algo_curse_file_env(),
+        algo_curse_max_age_days=resolve_algo_curse_max_age_days_env(),
     )

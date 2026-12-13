@@ -281,3 +281,304 @@ def test_workout_summary_totals_daily_activity() -> None:
     assert summary["total_distance_m"] == 4200
     assert summary["total_calories_kcal"] == 300
     assert summary["latest_workout"] == records[-1]
+
+
+def test_heart_rate_alert_summaries_deduplicate_and_sanitize() -> None:
+    records = [
+        {
+            "measured_at": "2026-09-15T10:10:00+08:00",
+            "sid": "secret-watch-sid",
+            "source_updated_at": "2026-09-15T10:11:00+08:00",
+            "metrics": {
+                "start_time": 1789437600,
+                "end_time": 1789438200,
+                "threshold_bpm": 120,
+                "samples": [
+                    {"time": 1789437600, "bpm": 125},
+                    {"time": 1789438200, "bpm": 134},
+                ],
+            },
+        },
+        # Duplicate same event window should not be double-counted
+        {
+            "measured_at": "2026-09-15T10:10:00+08:00",
+            "sid": "secret-watch-sid",
+            "source_updated_at": "2026-09-15T10:12:00+08:00",
+            "metrics": {
+                "start_time": 1789437600,
+                "end_time": 1789438200,
+                "threshold_bpm": 120,
+                "samples": [
+                    {"time": 1789437600, "bpm": 125},
+                    {"time": 1789438200, "bpm": 136},
+                ],
+            },
+        },
+    ]
+
+    high = HealthBundleService._summary("high_heart_rate", records)
+    assert high["event_count"] == 1
+    assert high["raw_count"] == 2
+    assert high["duplicates_removed"] == 1
+    assert high["total_event_seconds"] == 600
+    assert high["latest_threshold_bpm"] == 120
+    assert high["peak_bpm"] == 136
+    assert high["interpretation"] == "observed_events_only"
+    assert "sid" not in high["latest_event"]
+    assert "samples" not in high["latest_event"]["metrics"]
+    assert high["latest_event"]["metrics"]["samples_count"] == 2
+
+    low_records = [
+        {
+            "measured_at": "2026-09-15T03:10:00+08:00",
+            "sid": "secret-watch-sid",
+            "metrics": {
+                "start_time": 1789412400,
+                "end_time": 1789413000,
+                "threshold_bpm": 50,
+                "samples": [{"time": 1789412400, "bpm": 44}, {"time": 1789413000, "bpm": 46}],
+            },
+        }
+    ]
+    low = HealthBundleService._summary("low_heart_rate", low_records)
+    assert low["event_count"] == 1
+    assert low["lowest_bpm"] == 44
+    assert low["latest_threshold_bpm"] == 50
+
+
+def test_dynamic_summary_prefers_watch_and_marks_overlap() -> None:
+    records = [
+        {
+            "measured_at": "2026-09-15T08:00:00+08:00",
+            "sid": "hlth.gen_phone",
+            "metrics": {
+                "start_time": 1789430400,
+                "end_time": 1789431000,
+                "steps": 500,
+                "distance": 350,
+                "calories": 20,
+                "activity_type_code": 1,
+            },
+        },
+        {
+            "measured_at": "2026-09-15T08:00:00+08:00",
+            "sid": "watch-123",
+            "metrics": {
+                "start_time": 1789430400,
+                "end_time": 1789431000,
+                "steps": 520,
+                "distance": 360,
+                "calories": 22,
+                "activity_type_code": 1,
+            },
+        },
+        {
+            "measured_at": "2026-09-15T09:00:00+08:00",
+            "sid": "watch-123",
+            "metrics": {
+                "start_time": 1789434000,
+                "end_time": 1789434300,
+                "steps": 200,
+                "distance": 140,
+                "calories": 8,
+                "activity_type_code": 2,
+            },
+        },
+    ]
+
+    summary = HealthBundleService._summary("dynamic", records)
+    assert summary["segment_count"] == 2
+    assert summary["raw_count"] == 3
+    assert summary["steps"] == 720
+    assert summary["distance"] == 500
+    assert summary["calories"] == 30
+    assert summary["total_duration_seconds"] == 900
+    assert summary["type_counts"] == {"1": 1, "2": 1}
+    assert summary["overlaps_with"] == ["steps", "calories"]
+    assert summary["source_resolution"]["duplicates_removed"] == 1
+    assert "sid" not in summary["latest_record"]
+
+
+def test_watch_sleep_and_independent_sleep_summaries_avoid_double_counting_and_redact() -> None:
+    night_records = [
+        {
+            "measured_at": "2026-09-15T00:00:00+08:00",
+            "sid": "watch-1",
+            "source_updated_at": "2026-09-15T07:00:00+08:00",
+            "metrics": {
+                "date_time": 1789401600,
+                "bedtime": 1789401000,
+                "duration_minutes": 420,
+                "deep_sleep_minutes": 100,
+                "light_sleep_minutes": 220,
+                "rem_sleep_minutes": 100,
+                "awake_minutes": 15,
+                "total_score": 85,
+                "friendly_score": 88,
+                "segments": [{"start_time": 1, "end_time": 2, "state": "deep"}],
+            },
+        },
+        {
+            "measured_at": "2026-09-15T00:00:00+08:00",
+            "sid": "watch-1",
+            "source_updated_at": "2026-09-15T08:00:00+08:00",
+            "metrics": {
+                "date_time": 1789401600,
+                "bedtime": 1789401000,
+                "duration_minutes": 430,
+                "deep_sleep_minutes": 105,
+                "light_sleep_minutes": 225,
+                "rem_sleep_minutes": 100,
+                "awake_minutes": 10,
+                "total_score": 87,
+                "friendly_score": 90,
+                "segments": [{"start_time": 1, "end_time": 2, "state": "deep"}],
+            },
+        },
+    ]
+    night = HealthBundleService._summary("watch_night_sleep", night_records)
+    assert night["session_count"] == 1
+    assert night["duplicates_removed"] == 1
+    assert night["total_duration_minutes"] == 430
+    assert night["total_deep_minutes"] == 105
+    assert night["latest_total_score"] == 87
+    assert night["overlaps_with_sleep"] is True
+    assert "sid" not in night["latest_session"]
+    assert "segments" not in night["latest_session"]["metrics"]
+
+    nap = HealthBundleService._summary(
+        "watch_daytime_sleep",
+        [
+            {
+                "measured_at": "2026-09-15T13:30:00+08:00",
+                "sid": "watch-1",
+                "metrics": {"date_time": 1789401600, "duration_minutes": 35, "segments": []},
+            }
+        ],
+    )
+    assert nap["session_count"] == 1
+    assert nap["total_duration_minutes"] == 35
+    assert nap["overlaps_with_sleep"] is True
+
+    diary = HealthBundleService._summary(
+        "sleep_diary",
+        [
+            {
+                "source_record_id": "diary:1",
+                "measured_at": "2026-09-15T08:00:00+08:00",
+                "sid": "secret-sid",
+                "value": {
+                    "mood": 2,
+                    "note": "private personal diary note",
+                    "user_id": "123456",
+                },
+            },
+            {
+                "source_record_id": "diary:1",
+                "measured_at": "2026-09-15T08:00:00+08:00",
+                "sid": "secret-sid",
+                "value": {
+                    "mood": 3,
+                    "note": "private personal diary note",
+                    "user_id": "123456",
+                },
+            },
+        ],
+    )
+    assert diary["count"] == 1
+    assert diary["duplicates_removed"] == 1
+    assert diary["counts_toward_sleep_duration"] is False
+    assert diary["has_notes"] is True
+    rendered_diary = str(diary)
+    assert "private personal diary note" not in rendered_diary
+    assert "secret-sid" not in rendered_diary
+    assert "123456" not in rendered_diary
+
+    for metric in ("sleep_animal", "sleep_wake_circle"):
+        indep = HealthBundleService._summary(
+            metric,
+            [
+                {
+                    "source_record_id": f"{metric}:1",
+                    "measured_at": "2026-09-15T08:00:00+08:00",
+                    "sid": "secret-sid",
+                    "value": {"animal_type": "bear", "token": "secret-tok"},
+                }
+            ],
+        )
+        assert indep["count"] == 1
+        assert indep["counts_toward_sleep_duration"] is False
+        assert "secret-sid" not in str(indep)
+        assert "secret-tok" not in str(indep)
+
+    ecg = HealthBundleService._summary(
+        "mc_ecg",
+        [
+            {
+                "source_record_id": "ecg:1",
+                "measured_at": "2026-09-15T09:00:00+08:00",
+                "sid": "watch-1",
+                "value": {
+                    "avg_hr": 72,
+                    "waveform": [1, 2, 3, 4],
+                    "pdf_url": "https://fds.example/secret.pdf",
+                    "obj_key": "secret-key",
+                    "note": "sensitive note",
+                },
+            }
+        ],
+    )
+    assert ecg["count"] == 1
+    assert ecg["interpretation"] == "observed_records_only"
+    assert "secret.pdf" not in str(ecg)
+    assert "secret-key" not in str(ecg)
+    assert "sensitive note" not in str(ecg)
+    assert "waveform" not in ecg["latest_record"]["value"]
+    assert ecg["latest_record"]["value"]["waveform_count"] == 4
+
+
+def test_single_and_extreme_numeric_metric_summaries() -> None:
+    for metric, field, values in (
+        ("single_heart_rate", "heart_rate_bpm", [68, 76]),
+        ("single_spo2", "spo2_percent", [97, 99]),
+        ("single_stress", "stress", [30, 50]),
+        ("body_momentum", "body_momentum", [10, 30]),
+        ("light_sensitivity_value", "light_sensitivity_value", [100, 300]),
+    ):
+        records = [
+            {
+                "source_record_id": f"{metric}:{i}",
+                "measured_at": f"2026-09-15T10:0{i}:00+08:00",
+                "sid": "watch-1",
+                "metrics": {field: val},
+            }
+            for i, val in enumerate(values)
+        ]
+        summary = HealthBundleService._summary(metric, records)
+        assert summary["count"] == 2
+        assert summary["field"] == field
+        assert summary["latest"] == values[-1]
+        assert summary["min"] == min(values)
+        assert summary["max"] == max(values)
+        assert summary["avg"] == sum(values) / len(values)
+        assert "sid" not in summary["latest_record"]
+
+    # Daily max/min heart rate deduplicate by date_time
+    max_hr = HealthBundleService._summary(
+        "max_heart_rate",
+        [
+            {
+                "measured_at": "2026-09-15T00:00:00+08:00",
+                "source_updated_at": "2026-09-15T12:00:00+08:00",
+                "metrics": {"date_time": 1789401600, "heart_rate_bpm": 120},
+            },
+            {
+                "measured_at": "2026-09-15T00:00:00+08:00",
+                "source_updated_at": "2026-09-15T20:00:00+08:00",
+                "metrics": {"date_time": 1789401600, "heart_rate_bpm": 135},
+            },
+        ],
+    )
+    assert max_hr["count"] == 1
+    assert max_hr["duplicates_removed"] == 1
+    assert max_hr["latest"] == 135

@@ -16,3 +16,8 @@ __pycache__/
 .worktrees/
 *.pyc
 node_modules/
+build/
+dist/
+presets.json
+*.apk
+*.so

@@ -18,7 +18,19 @@ def _mapped(value: dict[str, Any], fields: dict[str, tuple[str, ...]]) -> dict[s
 
 
 SLEEP_STATE_NAMES: dict[int, str] = {2: "deep", 3: "light", 4: "rem", 5: "awake"}
-MENSTRUATION_BOUNDARY_NAMES: dict[int, str] = {1: "period_start", 2: "period_end"}
+MENSTRUATION_BOUNDARY_NAMES: dict[int, str] = {
+    1: "period_start",
+    2: "period_end",
+    3: "period_start_end",
+}
+TEMPERATURE_TREND_STATUS_NAMES: dict[int, str] = {
+    0: "normal",
+    1: "low_anomaly",
+    2: "high_anomaly",
+    8: "no_data",
+    9: "invalid_sample",
+    10: "insufficient_baseline",
+}
 # Verified against Xiaomi Fitness body-type chart on 2026-08-22.
 BODY_SHAPE_NAMES: dict[int, str] = {0: "healthy"}
 
@@ -30,7 +42,25 @@ def _normalize_sleep_segments(value: Any) -> Any:
         if not isinstance(segment, dict):
             normalized.append(segment); continue
         state_code = segment.get("state")
-        normalized.append({"start_time": segment.get("start_time"), "end_time": segment.get("end_time"), "state_code": state_code, "state": SLEEP_STATE_NAMES.get(state_code) if isinstance(state_code, int) else None, "raw_segment": dict(segment)})
+        normalized.append({"start_time": segment.get("start_time"), "end_time": segment.get("end_time"), "state_code": state_code, "state": SLEEP_STATE_NAMES.get(state_code) if isinstance(state_code, int) and not isinstance(state_code, bool) else None, "raw_segment": dict(segment)})
+    return normalized
+
+
+def _normalize_heart_rate_alert_samples(value: Any) -> Any:
+    if not isinstance(value, list):
+        return value
+    normalized = []
+    for sample in value:
+        if not isinstance(sample, dict):
+            normalized.append(sample)
+            continue
+        normalized.append(
+            {
+                "time": sample.get("time"),
+                "bpm": sample.get("value"),
+                "raw_sample": dict(sample),
+            }
+        )
     return normalized
 
 
@@ -56,6 +86,66 @@ SINGLE_TEMPERATURE_FIELDS = {
 TEMPERATURE_CHARACTERISTIC_FIELDS = {
     "measurement_time": ("time",),
 }
+HEART_RATE_ALERT_FIELDS = {
+    "start_time": ("start_time",),
+    "end_time": ("end_time",),
+    "threshold_bpm": ("threshold",),
+    "samples": ("items",),
+}
+HEART_RATE_EXTREME_FIELDS = {
+    "measurement_time": ("time",),
+    "date_time": ("date_time",),
+    "heart_rate_bpm": ("bpm",),
+    "timezone": ("timezone",),
+}
+SINGLE_HEART_RATE_FIELDS = {
+    "measurement_time": ("time",),
+    "heart_rate_bpm": ("bpm",),
+}
+SINGLE_SPO2_FIELDS = {
+    "measurement_time": ("time",),
+    "spo2_percent": ("spo2",),
+}
+SINGLE_STRESS_FIELDS = {
+    "measurement_time": ("time",),
+    "stress": ("stress",),
+}
+DYNAMIC_ACTIVITY_FIELDS = {
+    "start_time": ("start_time",),
+    "end_time": ("end_time",),
+    "steps": ("steps",),
+    "distance": ("distance",),
+    "calories": ("calories",),
+    "activity_type_code": ("type",),
+}
+BODY_MOMENTUM_FIELDS = {
+    "measurement_time": ("time",),
+    "body_momentum": ("body_momentum",),
+}
+LIGHT_SENSITIVITY_FIELDS = {
+    "measurement_time": ("time",),
+    "light_sensitivity_value": ("light_sensitivity_value",),
+}
+WATCH_NIGHT_SLEEP_FIELDS = {
+    "date_time": ("date_time",),
+    "bedtime": ("bedtime",),
+    "wake_time": ("wake_up_time", "wake_time"),
+    "duration_minutes": ("duration",),
+    "deep_sleep_minutes": ("sleep_deep_duration", "deep_sleep_duration"),
+    "light_sleep_minutes": ("sleep_light_duration", "light_sleep_duration"),
+    "rem_sleep_minutes": ("sleep_rem_duration", "rem_sleep_duration"),
+    "awake_minutes": ("sleep_awake_duration", "awake_duration"),
+    "total_score": ("total_score",),
+    "friendly_score": ("friendly_score",),
+    "timezone": ("timezone",),
+    "segments": ("items", "segments", "segment_details"),
+}
+WATCH_DAYTIME_SLEEP_FIELDS = {
+    "date_time": ("date_time",),
+    "duration_minutes": ("duration",),
+    "timezone": ("timezone",),
+    "segments": ("items", "segments", "segment_details"),
+}
 
 
 def map_health_value(key: str, value: Any) -> Any:
@@ -70,9 +160,43 @@ def map_health_value(key: str, value: Any) -> Any:
     if key == "menstruation":
         mapped = _mapped(value, MENSTRUATION_FIELDS); code = mapped.get("status_code"); mapped["boundary_type"] = MENSTRUATION_BOUNDARY_NAMES.get(code) if isinstance(code, int) else None; return mapped
     if key == "temperature_trend":
-        return _mapped(value, TEMPERATURE_TREND_FIELDS)
+        mapped = _mapped(value, TEMPERATURE_TREND_FIELDS)
+        code = mapped.get("status_code")
+        mapped["status"] = TEMPERATURE_TREND_STATUS_NAMES.get(code) if isinstance(code, int) and not isinstance(code, bool) else None
+        return mapped
     if key == "single_temperature":
-        return _mapped(value, SINGLE_TEMPERATURE_FIELDS)
+        mapped = _mapped(value, SINGLE_TEMPERATURE_FIELDS)
+        if "body_temperature" in value:
+            mapped["body_temperature_c"] = value["body_temperature"]
+            if isinstance(mapped.get("unmapped"), dict):
+                mapped["unmapped"].pop("body_temperature", None)
+        return mapped
     if key == "temperature_characteristic":
         return _mapped(value, TEMPERATURE_CHARACTERISTIC_FIELDS)
+    if key in ("high_heart_rate", "low_heart_rate"):
+        mapped = _mapped(value, HEART_RATE_ALERT_FIELDS)
+        mapped["samples"] = _normalize_heart_rate_alert_samples(mapped.get("samples"))
+        return mapped
+    if key in ("max_heart_rate", "min_heart_rate"):
+        return _mapped(value, HEART_RATE_EXTREME_FIELDS)
+    if key == "single_heart_rate":
+        return _mapped(value, SINGLE_HEART_RATE_FIELDS)
+    if key == "single_spo2":
+        return _mapped(value, SINGLE_SPO2_FIELDS)
+    if key == "single_stress":
+        return _mapped(value, SINGLE_STRESS_FIELDS)
+    if key == "dynamic":
+        return _mapped(value, DYNAMIC_ACTIVITY_FIELDS)
+    if key == "body_momentum":
+        return _mapped(value, BODY_MOMENTUM_FIELDS)
+    if key == "light_sensitivity_value":
+        return _mapped(value, LIGHT_SENSITIVITY_FIELDS)
+    if key == "watch_night_sleep":
+        mapped = _mapped(value, WATCH_NIGHT_SLEEP_FIELDS)
+        mapped["segments"] = _normalize_sleep_segments(mapped.get("segments"))
+        return mapped
+    if key == "watch_daytime_sleep":
+        mapped = _mapped(value, WATCH_DAYTIME_SLEEP_FIELDS)
+        mapped["segments"] = _normalize_sleep_segments(mapped.get("segments"))
+        return mapped
     return dict(value)

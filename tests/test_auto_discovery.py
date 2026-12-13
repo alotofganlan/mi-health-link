@@ -5,6 +5,8 @@ import pytest
 from mi_health_link.auto_discovery import (
     AutoDiscoveryRunner,
     DiscoveryError,
+    HIGH_DENSITY_WINDOW_KEYS,
+    HIGH_DENSITY_WINDOW_SECONDS,
     XiaomiAuthExpiredError,
     extract_latest_keys,
 )
@@ -367,3 +369,249 @@ def test_xiaomi_401_is_classified_as_xiaomi_auth_expired():
         AutoDiscoveryRunner(client=client, store=store).run()
 
     assert raised.value.code == "xiaomi_auth_expired"
+
+
+class _OkHistoryClient:
+    def __init__(self):
+        self.calls = []
+
+    def encrypted_post(self, path, payload):
+        self.calls.append((path, payload))
+        return xr({"code": 0, "result": {"data_list": [], "has_more": False}})
+
+
+def _assert_contiguous_slices(windows, expected_start, expected_end, max_span):
+    assert windows, "expected at least one window"
+    assert windows[0][0] == expected_start
+    assert windows[-1][1] == expected_end
+    for index, (start, end) in enumerate(windows):
+        assert start <= end
+        assert (end - start + 1) <= max_span
+        if index > 0:
+            assert start == windows[index - 1][1] + 1
+
+
+@pytest.mark.parametrize("key", sorted(HIGH_DENSITY_WINDOW_KEYS))
+def test_high_density_keys_slice_by_at_most_2_days_across_all_entrypoints(key):
+    assert HIGH_DENSITY_WINDOW_SECONDS == 2 * 86400
+    assert HIGH_DENSITY_WINDOW_KEYS == frozenset({
+        "body_momentum",
+        "light_sensitivity_value",
+    })
+    end_time = 2_000_000_000
+
+    # 1. run() -> _backfill_key (30-day initial policy)
+    store_run = FakeStore(known={key}, observed={key})
+    client_run = _OkHistoryClient()
+    AutoDiscoveryRunner(
+        client=client_run,
+        store=store_run,
+        now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+    ).run(backfill_start_time=0)
+    run_windows = [
+        (payload["start_time"], payload["end_time"])
+        for path, payload in client_run.calls
+        if path.endswith("get_fitness_data_by_time")
+    ]
+    _assert_contiguous_slices(
+        run_windows,
+        end_time - 30 * 86400,
+        end_time,
+        HIGH_DENSITY_WINDOW_SECONDS,
+    )
+    assert len(run_windows) == 16
+    assert store_run.progress[key] == end_time + 1
+    assert key in store_run.backfilled
+
+    # 2. sync_range() over 5 days inclusive (exact boundaries, no gap)
+    range_start = 1_000
+    range_end = range_start + 5 * 86400
+    events = []
+    client_range = _OkHistoryClient()
+    AutoDiscoveryRunner(
+        client=client_range,
+        store=FakeStore(known={key}, observed={key}),
+        progress=events.append,
+    ).sync_range(
+        selected_keys=(key,),
+        start_time=range_start,
+        end_time=range_end,
+    )
+    range_windows = [
+        (payload["start_time"], payload["end_time"])
+        for _, payload in client_range.calls
+    ]
+    assert range_windows == [
+        (1_000, 173_799),
+        (173_800, 346_599),
+        (346_600, 433_000),
+    ]
+    _assert_contiguous_slices(
+        range_windows, range_start, range_end, HIGH_DENSITY_WINDOW_SECONDS
+    )
+    assert f"[range {key}] completed 1000..173799" in events
+    assert f"[range {key}] completed 346600..433000" in events
+
+    # 3. sync_recent() over 5 days inclusive
+    checked = []
+    client_recent = _OkHistoryClient()
+    AutoDiscoveryRunner(
+        client=client_recent,
+        store=FakeStore(known={key}, observed={key}),
+        now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+    ).sync_recent(
+        selected_keys=(key,),
+        recent_window_seconds=5 * 86400,
+        on_checked_range=lambda *args: checked.append(args),
+    )
+    recent_windows = [
+        (payload["start_time"], payload["end_time"])
+        for path, payload in client_recent.calls
+        if path.endswith("get_fitness_data_by_time")
+    ]
+    _assert_contiguous_slices(
+        recent_windows,
+        end_time - 5 * 86400,
+        end_time,
+        HIGH_DENSITY_WINDOW_SECONDS,
+    )
+    assert len(recent_windows) == 3
+    assert checked == [(key, end_time - 5 * 86400, end_time)]
+
+    # 4. Smaller caller-specified history_window_seconds is still honored
+    client_small = _OkHistoryClient()
+    AutoDiscoveryRunner(
+        client=client_small,
+        store=FakeStore(known={key}, observed={key}),
+        history_window_seconds=86400,
+    ).sync_range(
+        selected_keys=(key,),
+        start_time=0,
+        end_time=2 * 86400 - 1,
+    )
+    assert [
+        (payload["start_time"], payload["end_time"])
+        for _, payload in client_small.calls
+    ] == [(0, 86_399), (86_400, 172_799)]
+
+
+def test_normal_key_keeps_standard_window_size_for_5_day_range():
+    client = _OkHistoryClient()
+    AutoDiscoveryRunner(
+        client=client,
+        store=FakeStore(known={"heart_rate"}, observed={"heart_rate"}),
+    ).sync_range(
+        selected_keys=("heart_rate",),
+        start_time=1_000,
+        end_time=1_000 + 5 * 86400,
+    )
+    assert [
+        (payload["start_time"], payload["end_time"])
+        for _, payload in client.calls
+    ] == [(1_000, 1_000 + 5 * 86400)]
+
+
+@pytest.mark.parametrize(
+    "bad_result",
+    [
+        {"data_list": [], "has_more": True},
+        {"data_list": [], "has_more": True, "next_key": None},
+        {"data_list": [], "has_more": True, "next_key": ""},
+        {"data_list": [], "has_more": True, "next_key": "   "},
+    ],
+)
+def test_has_more_without_next_key_raises_and_never_marks_coverage(bad_result):
+    end_time = 2_000_000_000
+    ok_latest = xr({"code": 0, "result": {"data_list": []}})
+    truncated = xr({"code": 0, "result": bad_result})
+
+    # 1. run() must raise and must NOT advance checkpoint or mark backfilled
+    store_run = FakeStore(known={"body_momentum"}, observed={"body_momentum"})
+    with pytest.raises(DiscoveryError, match="has_more=true without next_key"):
+        AutoDiscoveryRunner(
+            client=FakeClient([ok_latest, truncated]),
+            store=store_run,
+            now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+        ).run(backfill_start_time=0)
+    assert "body_momentum" not in store_run.progress
+    assert "body_momentum" not in store_run.backfilled
+
+    # 2. sync_range() must raise and must NOT emit range completed
+    events = []
+    with pytest.raises(DiscoveryError, match="has_more=true without next_key"):
+        AutoDiscoveryRunner(
+            client=FakeClient([truncated]),
+            store=FakeStore(known={"body_momentum"}, observed={"body_momentum"}),
+            progress=events.append,
+        ).sync_range(
+            selected_keys=("body_momentum",),
+            start_time=100,
+            end_time=200,
+        )
+    assert not any("completed 100..200" in msg for msg in events)
+
+    # 3. Targeted sync_recent() must raise and must NOT mark checked
+    checked_targeted = []
+    with pytest.raises(DiscoveryError, match="has_more=true without next_key"):
+        AutoDiscoveryRunner(
+            client=FakeClient([ok_latest, truncated]),
+            store=FakeStore(known={"body_momentum"}, observed={"body_momentum"}),
+            now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+        ).sync_recent(
+            selected_keys=("body_momentum",),
+            recent_window_seconds=3600,
+            on_checked_range=lambda *args: checked_targeted.append(args),
+        )
+    assert checked_targeted == []
+
+
+def test_unscoped_sync_recent_isolates_has_more_without_next_key_and_skips_coverage():
+    end_time = 2_000_000_000
+    checked = []
+
+    class PartialTruncatedClient:
+        def encrypted_post(self, path, payload):
+            if path.endswith("get_latest_fitness_data"):
+                return xr({"code": 0, "result": {"data_list": []}})
+            if payload["key"] == "body_momentum":
+                return xr({"code": 0, "result": {"data_list": [], "has_more": True, "next_key": ""}})
+            return xr({"code": 0, "result": {"data_list": [], "has_more": False}})
+
+    res = AutoDiscoveryRunner(
+        client=PartialTruncatedClient(),
+        store=FakeStore(
+            known={"body_momentum", "heart_rate"},
+            observed={"body_momentum", "heart_rate"},
+        ),
+        now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+    ).sync_recent(
+        recent_window_seconds=3600,
+        on_checked_range=lambda *args: checked.append(args),
+    )
+
+    assert "body_momentum" in res.errors
+    assert "has_more=true without next_key" in res.errors["body_momentum"]
+    assert "heart_rate" not in res.errors
+    assert [key for key, _, _ in checked] == ["heart_rate"]
+
+
+def test_max_history_pages_limit_is_preserved_within_2_day_slice():
+    end_time = 2_000_000_000
+    checked = []
+    page1 = xr({"code": 0, "result": {"data_list": [], "has_more": True, "next_key": "c1"}})
+    page2 = xr({"code": 0, "result": {"data_list": [], "has_more": True, "next_key": "c2"}})
+    ok_latest = xr({"code": 0, "result": {"data_list": []}})
+
+    with pytest.raises(DiscoveryError, match="exceeded 2 pages"):
+        AutoDiscoveryRunner(
+            client=FakeClient([ok_latest, page1, page2]),
+            store=FakeStore(known={"body_momentum"}, observed={"body_momentum"}),
+            now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+            max_history_pages=2,
+        ).sync_recent(
+            selected_keys=("body_momentum",),
+            recent_window_seconds=3600,
+            on_checked_range=lambda *args: checked.append(args),
+        )
+
+    assert checked == []

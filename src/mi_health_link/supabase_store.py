@@ -12,19 +12,36 @@ from .parsers import parse_sleep_entry
 
 GENERIC_NORMALIZED_KEYS = frozenset({
     "abnormal_heart_beat",
+    "body_momentum",
     "calories",
+    "dynamic",
     "grade_prediction",
+    "high_heart_rate",
+    "light_sensitivity_value",
+    "low_heart_rate",
+    "max_heart_rate",
+    "mc_blood_pressure",
+    "mc_ecg",
     "menstrual_symptoms",
+    "min_heart_rate",
     "pai",
     "resting_heart_rate",
     "running_ability_index",
+    "single_heart_rate",
+    "single_spo2",
+    "single_stress",
     "single_temperature",
+    "sleep_animal",
+    "sleep_diary",
+    "sleep_wake_circle",
     "steps",
     "stress",
     "temperature_trend",
     "training_load",
     "valid_stand",
     "vitality",
+    "watch_daytime_sleep",
+    "watch_night_sleep",
 })
 
 
@@ -40,14 +57,62 @@ def stable_source_record_id(record_type: str, payload: Any) -> str:
 
 
 def _epoch_iso(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            numeric = int(stripped)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc).isoformat()
+        seconds: float = numeric / 1000.0 if abs(numeric) >= 10_000_000_000 else float(numeric)
+    else:
+        try:
+            numeric = int(value)
+        except (TypeError, ValueError):
+            return None
+        seconds = numeric / 1000.0 if abs(numeric) >= 10_000_000_000 else float(numeric)
     try:
-        seconds = int(value)
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _resolve_measured_at(record: dict[str, Any]) -> str | None:
+    for candidate in (record.get("time"), record.get("measured_at")):
+        resolved = _epoch_iso(candidate)
+        if resolved is not None:
+            return resolved
+    value = record.get("value")
+    if isinstance(value, dict):
+        for field in ("time", "start_time", "date_time", "end_time", "measured_at", "update_time"):
+            resolved = _epoch_iso(value.get(field))
+            if resolved is not None:
+                return resolved
+    return _epoch_iso(record.get("update_time"))
+
+
+def _clean_zone_offset(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
     except (TypeError, ValueError):
         return None
-    return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
 
 
 def _normalized_record_id(record: dict[str, Any]) -> str:
+    explicit_id = record.get("source_record_id")
+    if explicit_id not in (None, ""):
+        return str(explicit_id)
     watermark = record.get("watermark")
     if watermark not in (None, ""):
         return str(watermark)
@@ -57,6 +122,39 @@ def _normalized_record_id(record: dict[str, Any]) -> str:
     if sid not in (None, "") and time_value is not None:
         return f"{sid}:{key}:{time_value}"
     return stable_source_record_id(f"health_record:{key}", record)
+
+
+def _deduplicate_upsert_bodies(
+    on_conflict: str,
+    bodies: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    conflict_cols = tuple(col.strip() for col in on_conflict.split(",") if col.strip())
+    if not conflict_cols or len(bodies) <= 1:
+        return bodies
+
+    deduped: list[dict[str, Any]] = []
+    index_by_key: dict[tuple[Any, ...], int] = {}
+    for row in bodies:
+        conflict_key = tuple(row.get(col) for col in conflict_cols)
+        if any(part is None for part in conflict_key):
+            deduped.append(row)
+            continue
+        existing_idx = index_by_key.get(conflict_key)
+        if existing_idx is None:
+            index_by_key[conflict_key] = len(deduped)
+            deduped.append(row)
+            continue
+        existing = deduped[existing_idx]
+        existing_updated = existing.get("source_updated_at")
+        candidate_updated = row.get("source_updated_at")
+        if (
+            isinstance(existing_updated, str)
+            and isinstance(candidate_updated, str)
+            and candidate_updated < existing_updated
+        ):
+            continue
+        deduped[existing_idx] = row
+    return deduped
 
 
 def _normalized_metadata(record: dict[str, Any]) -> dict[str, Any]:
@@ -401,7 +499,7 @@ class SupabaseStore:
         key = str(record.get("key") or "")
         value = record.get("value")
         metrics = record.get("metrics")
-        measured_at = _epoch_iso(record.get("time"))
+        measured_at = _resolve_measured_at(record)
         if measured_at is None:
             return None
         metadata = _normalized_metadata(record)
@@ -490,6 +588,11 @@ class SupabaseStore:
             )
 
         if key in GENERIC_NORMALIZED_KEYS:
+            source_updated_at = _epoch_iso(
+                record.get("update_time")
+                if record.get("update_time") is not None
+                else record.get("source_updated_at")
+            )
             return (
                 "health_records",
                 "source,key,source_record_id",
@@ -498,10 +601,10 @@ class SupabaseStore:
                     "key": key,
                     "source_record_id": _normalized_record_id(record),
                     "measured_at": measured_at,
-                    "source_updated_at": _epoch_iso(record.get("update_time")),
+                    "source_updated_at": source_updated_at,
                     "sid": None if record.get("sid") is None else str(record.get("sid")),
                     "zone_name": record.get("zone_name"),
-                    "zone_offset": record.get("zone_offset"),
+                    "zone_offset": _clean_zone_offset(record.get("zone_offset")),
                     "value": value,
                     "metrics": metrics if isinstance(metrics, dict) else {},
                     "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -636,14 +739,15 @@ class SupabaseStore:
                 continue
             table, on_conflict, body = write
             grouped.setdefault((table, on_conflict), []).append(body)
-            handled += 1
 
         for (table, on_conflict), bodies in grouped.items():
+            deduped = _deduplicate_upsert_bodies(on_conflict, bodies)
             self._upsert_table(
                 table=table,
                 on_conflict=on_conflict,
-                body=bodies,
+                body=deduped,
             )
+            handled += len(deduped)
         return handled
 
     def upsert_normalized_record(self, record: dict[str, Any]) -> bool:

@@ -4,7 +4,15 @@ from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 from mi_health_link.mcp_health_data import METRIC_SOURCES
-from mi_health_link.morning_health import MORNING_METRICS, MorningHealthService
+from mi_health_link.morning_health import (
+    MORNING_EXCLUDED_METRICS,
+    MORNING_EXCLUDED_ORDINARY_METRICS,
+    MORNING_METRICS,
+    MorningHealthService,
+)
+from mi_health_link.special_health import SPECIAL_KEYS
+
+EXTENDED_HEALTH_KEYS = MORNING_EXCLUDED_ORDINARY_METRICS | SPECIAL_KEYS
 
 
 def _boundary(kind: str, day: str) -> dict[str, str]:
@@ -126,9 +134,37 @@ def test_build_returns_yesterday_health_trends_cycle_and_coverage():
 
 
 def test_morning_metrics_cover_every_normalized_metric_or_top_level_section():
-    assert set(MORNING_METRICS) == set(METRIC_SOURCES) - {"sleep", "menstruation"}
+    assert len(EXTENDED_HEALTH_KEYS) == 17
+    assert len(MORNING_EXCLUDED_METRICS) == 19
+    assert len(METRIC_SOURCES) == 41
+    assert len(MORNING_METRICS) == 22
+    assert set(MORNING_METRICS) == set(METRIC_SOURCES) - MORNING_EXCLUDED_METRICS
     assert "abnormal_heart_beat" in MORNING_METRICS
     assert "vitality" in MORNING_METRICS
+    for excluded in EXTENDED_HEALTH_KEYS:
+        assert excluded not in MORNING_METRICS
+
+
+def test_morning_build_never_queries_or_exposes_extended_diary_or_medical_metrics():
+    reader = FakeReader()
+    result = MorningHealthService(reader, ZoneInfo("Asia/Shanghai")).build(date(2026, 9, 14))
+
+    queried_metrics = {metric for metric, _, _ in reader.queries}
+    assert queried_metrics.isdisjoint(EXTENDED_HEALTH_KEYS)
+    for sensitive in (
+        "sleep_diary",
+        "sleep_animal",
+        "sleep_wake_circle",
+        "mc_ecg",
+        "mc_blood_pressure",
+        "watch_night_sleep",
+        "watch_daytime_sleep",
+        "high_heart_rate",
+        "low_heart_rate",
+    ):
+        assert sensitive not in result["health"]
+        assert sensitive not in result["trends"]
+        assert sensitive not in result["data_coverage"]
 
 
 def test_missing_metric_is_not_zero():

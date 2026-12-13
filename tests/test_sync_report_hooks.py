@@ -117,3 +117,4 @@ def test_auto_sync_runs_shared_report_check_when_sleep_is_in_scope(monkeypatch, 
     assert status == 0
     assert calls == [True]
     assert '"sleep_report": {"ok": true, "status": "report_triggered"}' in capsys.readouterr().out
+

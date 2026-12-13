@@ -13,6 +13,10 @@ from mi_health_link.blood_glucose import (
 from mi_health_link.config import Settings
 
 
+def test_blood_glucose_parser_uses_new_command_name():
+    assert glucose_cli.build_parser().prog == "mi-health-link-blood-glucose"
+
+
 def test_xiaomi_blood_glucose_cli_module_exists():
     assert importlib.util.find_spec("mi_health_link.blood_glucose_cli") is not None
 

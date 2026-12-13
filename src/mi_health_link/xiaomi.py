@@ -100,6 +100,33 @@ class XiaomiHealthClient:
             },
         )
 
+    def get_user_device_settings(
+        self,
+        *,
+        did: str = "xiaomiwear_app",
+        module: str = "device_setting",
+        update_time: int = 0,
+        last_id: int = 0,
+        limit: int = 20,
+    ) -> XiaomiResponse:
+        """Read user/app settings without modifying cloud data.
+
+        APK 3.62.0 SettingItemService declares @BaseUrl(path="healthapp/") and
+        @Secret(pathPrefix="healthapp/"), so CloudInterceptor signs the path
+        with the "healthapp/" prefix stripped.
+        """
+        return self.encrypted_post(
+            "/healthapp/setting/get_user_device_settings",
+            {
+                "did": did,
+                "module": module,
+                "update_time": int(update_time),
+                "last_id": int(last_id),
+                "limit": int(limit),
+            },
+            sign_path="/setting/get_user_device_settings",
+        )
+
     def _refresh_with_pass_token(self) -> bool:
         pass_token = self.settings.pass_token or self.credentials.pass_token
         if not pass_token:
@@ -119,8 +146,14 @@ class XiaomiHealthClient:
         self.retry_progress("[auth] Xiaomi session refreshed")
         return True
 
-    def encrypted_post(self, path: str, payload: dict[str, Any]) -> XiaomiResponse:
-        response = self._encrypted_post_once(path, payload)
+    def encrypted_post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        sign_path: str | None = None,
+    ) -> XiaomiResponse:
+        response = self._encrypted_post_once(path, payload, sign_path=sign_path)
         if response.status_code != 401 or not (self.settings.pass_token or self.credentials.pass_token):
             return response
 
@@ -140,17 +173,24 @@ class XiaomiHealthClient:
 
         if not refreshed:
             return response
-        return self._encrypted_post_once(path, payload)
+        return self._encrypted_post_once(path, payload, sign_path=sign_path)
 
-    def _encrypted_post_once(self, path: str, payload: dict[str, Any]) -> XiaomiResponse:
+    def _encrypted_post_once(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        sign_path: str | None = None,
+    ) -> XiaomiResponse:
         plaintext = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         signed = None
         response = None
+        effective_sign_path = sign_path if sign_path is not None else path
 
         for attempt in range(NETWORK_ATTEMPTS):
             nonce = generate_nonce()
             signed = sign_payload(
-                path=path,
+                path=effective_sign_path,
                 plaintext=plaintext,
                 ssecurity_b64=self.credentials.ssecurity,
                 nonce=nonce,

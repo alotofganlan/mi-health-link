@@ -18,6 +18,7 @@ def test_nightscout_service_runs_current_cgm_mirror():
     # The timer path is limited to production sync commands.
     assert "inspect-cgm-recent" not in runner
     assert "mi-health-link-blood-glucose" not in runner
+    assert "xiaomi-health-blood-glucose" not in runner
     assert "CGM_INSPECT_" not in runner
     assert "CGM_PROBE_" not in runner
     assert "probe-cgm-latest-two --send" not in runner

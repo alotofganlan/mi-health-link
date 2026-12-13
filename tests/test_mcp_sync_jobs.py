@@ -194,6 +194,11 @@ def test_global_run_sync_persists_each_successful_recent_checked_range(monkeypat
     monkeypatch.setattr(mcp_sync, "AutoDiscoveryRunner", Runner)
     monkeypatch.setattr(mcp_sync, "WorkoutSyncRunner", WorkoutRunner)
     monkeypatch.setattr(mcp_sync, "DietSyncRunner", DietRunner)
+    monkeypatch.setattr(
+        mcp_sync,
+        "sync_special_window",
+        lambda *, client, store, key, start_time, end_time: 0,
+    )
     monkeypatch.setattr(mcp_sync, "datetime", FixedDatetime)
 
     result = mcp_sync.run_sync_now()
@@ -233,6 +238,36 @@ def test_global_run_sync_persists_each_successful_recent_checked_range(monkeypat
         ),
         (
             "diet",
+            "2033-05-17T03:33:20+00:00",
+            "2033-05-18T03:33:20+00:00",
+            "success",
+        ),
+        (
+            "mc_blood_pressure",
+            "2033-05-17T03:33:20+00:00",
+            "2033-05-18T03:33:20+00:00",
+            "success",
+        ),
+        (
+            "mc_ecg",
+            "2033-05-17T03:33:20+00:00",
+            "2033-05-18T03:33:20+00:00",
+            "success",
+        ),
+        (
+            "sleep_animal",
+            "2033-05-17T03:33:20+00:00",
+            "2033-05-18T03:33:20+00:00",
+            "success",
+        ),
+        (
+            "sleep_diary",
+            "2033-05-17T03:33:20+00:00",
+            "2033-05-18T03:33:20+00:00",
+            "success",
+        ),
+        (
+            "sleep_wake_circle",
             "2033-05-17T03:33:20+00:00",
             "2033-05-18T03:33:20+00:00",
             "success",
@@ -403,3 +438,4 @@ def test_sync_failure_exposes_machine_readable_error_code(monkeypatch) -> None:
         "Xiaomi Cloud session expired. Open Mi Fitness and sign in again, "
         "then update the VPS Xiaomi credentials."
     ]
+

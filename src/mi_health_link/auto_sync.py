@@ -2,19 +2,40 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from .auto_discovery import AutoDiscoveryRunner, DiscoveryError, XiaomiAuthExpiredError
 from .config import load_credentials, load_settings
+from .cycle_refresh import refresh_cycle_cache
 from .diet_sync import DietSyncRunner
+from .mcp_health_data import NormalizedHealthReader
 from .notifications import XIAOMI_AUTH_EXPIRED_MESSAGE, notify_xiaomi_auth_expired
 from .recent_sync import run_recent_sync
 from .temperature_store import TemperatureAwareStore
 from .wake_report import check_pending_sleep_report
 from .workout_sync import WorkoutSyncRunner
 from .xiaomi import XiaomiHealthClient
+
+
+CYCLE_REFRESH_TEMPERATURE_KEYS = frozenset({
+    "temperature_characteristic",
+    "temperature_trend",
+})
+
+
+def _should_run_cycle_refresh(
+    selected_keys: set[str] | None,
+    apk_path: str | None,
+) -> bool:
+    if not (apk_path or "").strip():
+        return False
+    if selected_keys is None:
+        return True
+    return bool(selected_keys & CYCLE_REFRESH_TEMPERATURE_KEYS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,6 +84,7 @@ def run(args: argparse.Namespace) -> int:
     def progress(message: str) -> None:
         print(message, file=sys.stderr, flush=True)
 
+    cycle_refresh: dict[str, object] | None = None
     try:
         with XiaomiHealthClient(settings, creds) as client:
             requested = None if args.selected_keys is None else {
@@ -79,6 +101,30 @@ def run(args: argparse.Namespace) -> int:
                 diet_runner_class=DietSyncRunner,
                 workout_runner_class=WorkoutSyncRunner,
             )
+            if _should_run_cycle_refresh(
+                requested,
+                os.getenv("MI_HEALTH_MENSTRUAL_APK"),
+            ):
+                try:
+                    reader = NormalizedHealthReader(
+                        settings.supabase_url,
+                        settings.supabase_service_role_key,
+                    )
+                    tz = ZoneInfo(os.getenv("WAKE_TIMEZONE", "Asia/Shanghai"))
+                    cycle_refresh = refresh_cycle_cache(
+                        client=client,
+                        reader=reader,
+                        tz=tz,
+                        progress=progress,
+                    )
+                except Exception as exc:
+                    progress(
+                        f"[cycle-refresh] non-blocking failure: {type(exc).__name__}"
+                    )
+                    cycle_refresh = {
+                        "status": "failed",
+                        "error_type": type(exc).__name__,
+                    }
     except XiaomiAuthExpiredError as exc:
         notify_xiaomi_auth_expired(XIAOMI_AUTH_EXPIRED_MESSAGE)
         print(f"Automatic sync failed: {exc}", file=sys.stderr)
@@ -94,15 +140,28 @@ def run(args: argparse.Namespace) -> int:
     if requested is None or "sleep" in requested:
         sleep_report = check_pending_sleep_report()
 
-    print(json.dumps({
+    health_errors = (
+        getattr(sync_result.health, "errors", None)
+        if sync_result.health is not None
+        else None
+    )
+    special_errors = getattr(sync_result, "special_errors", None)
+    summary_payload: dict[str, object] = {
         "status": "ok",
         "recent_window_hours": args.recent_window_hours,
         "discovered_count": len(sync_result.health.discovered_keys) if sync_result.health is not None else 0,
         "new_keys": sync_result.health.new_keys if sync_result.health is not None else [],
         "diet": sync_result.diet,
         "workout": sync_result.workout,
+        "special": getattr(sync_result, "special", None),
         "sleep_report": sleep_report,
-    }, ensure_ascii=False))
+        "cycle_refresh": cycle_refresh,
+    }
+    if health_errors:
+        summary_payload["health_errors"] = dict(health_errors)
+    if special_errors:
+        summary_payload["special_errors"] = dict(special_errors)
+    print(json.dumps(summary_payload, ensure_ascii=False))
     return 0
 
 
