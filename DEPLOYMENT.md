@@ -463,7 +463,7 @@ XIAOMI_AUTH_NTFY_TOKEN=
 
 ### 经期/排卵原生皮温算法回放（可选）
 
-默认部署已经提供基于历史经期与小米日历规则的周期估计，**无需安装额外依赖或准备 APK**。只有在你希望启用离线原生皮温算法回放（`algo_curse` 缓存）时，才需要执行本节：
+默认部署已经提供基于历史经期与小米日历规则的周期估计，**无需安装额外依赖或准备 APK**。只有在你希望启用离线原生皮温算法回放（`algo_curse` 缓存）或 `get_sleep_summary` 的离线原生睡眠评分回放时，才需要执行本节：
 
 1. 安装可选依赖（`unicorn` 与 `pyelftools`）：
 
@@ -471,8 +471,8 @@ XIAOMI_AUTH_NTFY_TOKEN=
 .venv/bin/pip install -e ".[menstrual-replay]"
 ```
 
-2. 自行准备一份合法获取的兼容版本小米运动健康 Android APK（当前按 3.62.0 版本 `lib/arm64-v8a/libmi-algo-menstrual.so` 做只读 SHA-256 校验；本仓库不分发 APK 或任何 `.so` 二进制，也不内置默认 APK 路径），放到 VPS 的受保护目录并设置权限为 `600`。
-3. 在 `.env` 中显式配置路径（未配置时自动跳过原生回放，回退日历规则估计）：
+2. 自行准备一份合法获取的兼容版本小米运动健康 Android APK（当前按 3.62.0 版本对应库做只读 SHA-256 校验：`lib/arm64-v8a/libmi-algo-menstrual.so` 与 `lib/arm64-v8a/libsleepquality.so`；本仓库不分发 APK 或任何 `.so` 二进制，也不内置默认 APK 路径），放到 VPS 的受保护目录并设置权限为 `600`。
+3. 在 `.env` 中显式配置路径（未配置时自动跳过原生回放，周期回退日历规则估计，睡眠汇总回退已存评分或无评分状态）：
 
 ```dotenv
 MI_HEALTH_MENSTRUAL_APK=/path/to/your/mi-fitness.apk
@@ -493,6 +493,23 @@ MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS=7
 - 当 APK 版本不匹配、皮温特征不足、缓存超过 `MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS` 或记录出现更新周期时，MCP 会自动安全回退到日历估计；
 - `algo_curse` 不包含“已确认排卵”标志，所有周期与排卵日估计仅供健康记录参考，不用于避孕或医疗诊断；
 - 不要将 APK、`.so` 文件或本地 `algo_curse` 缓存提交到 Git。
+
+### 每日睡眠汇总（`get_sleep_summary`）与可选小米云同龄对比
+
+`get_sleep_summary` 工具默认开箱即用，**无需安装 `.[menstrual-replay]` 或配置 APK**：在无 APK 环境下仍会完整计算睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签。
+
+- **可选原生睡眠评分回放**：复用上方同一个 `.[menstrual-replay]` 可选依赖与 `MI_HEALTH_MENSTRUAL_APK` 环境变量；未配置或校验失败时自动回退数据库已存评分或 `score.value = null`，不影响基础睡眠统计。
+- **可选小米云同龄用户对比（`sleep_peer`）**：仅在 `get_sleep_summary` 获得有效整数评分（`1..100`）时才会按需触发，向小米云发起只读同龄分布查询并带短超时、内存缓存与失败冷却。可通过以下可选环境变量定制（全部留空即可使用默认行为）：
+
+```dotenv
+# 可选：显式指定年龄或生日（YYYY-MM-DD）以跳过小米资料只读查询；未设置且云端无真实年龄时不猜测，安全降级
+MI_HEALTH_USER_AGE=
+MI_HEALTH_USER_BIRTHDAY=
+# 可选：同龄对比单次请求超时（秒，默认 4.0，范围 0.5..10.0）
+MI_HEALTH_SLEEP_PEER_TIMEOUT_SECONDS=
+```
+
+当未配置小米凭据、无法获取真实年龄或小米云超时/不可用时，同龄对比自动降级为 `unavailable`，不会中断 `get_sleep_summary`。详见 [每日睡眠汇总说明](docs/sleep_summary.md)。
 
 ### GitHub Actions
 

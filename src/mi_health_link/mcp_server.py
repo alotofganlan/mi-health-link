@@ -34,6 +34,7 @@ from .mcp_sync import SyncJobManager, get_default_sync_manager
 from .intensity_write import repair_intensity_window
 from .morning_health import MorningHealthService
 from .oauth_consent import oauth_consent_response, oauth_consent_script_response
+from .sleep_summary import build_sleep_summary
 from .wake_context import WakeContextService
 from .wake_endpoints import LocationUpdateService, UnlockProbeService
 from .wake_payloads import parse_location_update_payload, parse_unlock_payload
@@ -279,6 +280,25 @@ def create_mcp_server(
             **cycle,
             "menstruation_coverage": menstruation_coverage,
         }
+
+    @mcp.tool()
+    def get_sleep_summary(day: str | None = None) -> dict[str, object]:
+        """Return a Xiaomi Health-compatible daily sleep summary for a local sleep day (YYYY-MM-DD)."""
+        timezone_name = os.getenv("WAKE_TIMEZONE", "Asia/Shanghai")
+        report_timezone = ZoneInfo(timezone_name)
+        if day is None or not str(day).strip():
+            target_date = datetime.now(report_timezone).date()
+        else:
+            try:
+                target_date = date.fromisoformat(str(day).strip())
+            except ValueError as exc:
+                raise ValueError("day must be an ISO date (YYYY-MM-DD)") from exc
+        reader = health_reader or _default_health_reader(settings)
+        return build_sleep_summary(
+            reader=reader,
+            day=target_date,
+            timezone=report_timezone,
+        )
 
     @mcp.tool()
     def repair_intensity_from_heart_rate(

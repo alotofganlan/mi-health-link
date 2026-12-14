@@ -2,6 +2,13 @@
 
 本文件记录 `mi-health-link` 公开仓库的重要版本更新。
 
+## 2026-12-14 — 每日睡眠汇总（`get_sleep_summary`）、可选原生睡眠评分回放与同龄对比
+
+- **新增 MCP 工具 `get_sleep_summary`（`sleep_summary.py`）**：基于归一化 `sleep_sessions` 计算兼容小米运动健康规则的每日睡眠汇总，包括按醒来日跨日归组、重叠记录优先级去重、十分位最大余数分期占比、清醒次数、睡眠效率、7 天 IQR 入睡规律性及分项评估标签，并剥离设备 `sid` 与 `source_record_id`。
+- **可选离线原生睡眠评分回放（`sleep_replay.py`）**：复用公开版已有的 `MI_HEALTH_MENSTRUAL_APK` 配置与 `.[menstrual-replay]` 可选依赖，只读校验用户自备合法 APK（3.62.0）内 `lib/arm64-v8a/libsleepquality.so` 的固定 SHA-256，并在无外网、禁系统调用且限步数/限时的 Unicorn ARM64 沙箱中计算睡眠评分；不分发 APK/原生库且无默认 APK 路径，未配置或缺少依赖时自动安全降级。
+- **可选小米云同龄用户对比（`sleep_peer.py`）**：仅在存在有效睡眠评分（`1..100`）时按需发起只读同龄分布查询（支持可选 `MI_HEALTH_USER_AGE` / `MI_HEALTH_USER_BIRTHDAY` 与 `MI_HEALTH_SLEEP_PEER_TIMEOUT_SECONDS`），具备内存缓存、跨日失效与失败冷却；无凭据、无真实年龄或网络不可用时安全降级且不泄露个人资料或凭据信息。
+- **合成测试与文档**：新增 `test_sleep_summary.py`、`test_sleep_replay.py`、`test_sleep_peer.py` 三套无联网、无真实账号、无 APK 亦可完整通过的纯合成测试，并新增 `docs/sleep_summary.md` 及同步更新 README、部署、隐私与项目现状说明。
+
 ## 2026-12-13 — 41 项健康指标扩展、可选原生周期回放与安全公开 CI
 
 ### 健康指标扩展（共 41 项，新增 17 项）
