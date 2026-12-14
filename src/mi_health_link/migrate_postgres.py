@@ -714,7 +714,8 @@ def run(args: argparse.Namespace) -> int:
         return 2
     if not args.dry_run and not target_dsn:
         print(
-            "Target PostgreSQL DSN is required (--target-dsn or DATABASE_URL).",
+            "Target PostgreSQL DSN is required "
+            "(--target-dsn, MIGRATION_DATABASE_URL, or DATABASE_URL).",
             file=sys.stderr,
         )
         return 2
@@ -755,7 +756,16 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
-        print(f"Migration failed: {type(exc).__name__}", file=sys.stderr)
+        err_name = type(exc).__name__
+        if err_name == "InsufficientPrivilege":
+            print(
+                f"Migration failed: {err_name} "
+                "(ensure MIGRATION_DATABASE_URL uses the table/schema owner role, "
+                "not the least-privilege runtime app role)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Migration failed: {err_name}", file=sys.stderr)
         return 1
 
 

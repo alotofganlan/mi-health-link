@@ -31,6 +31,7 @@ from .cycle_prediction import (
     predict_xiaomi_cycle,
 )
 from .mcp_health_data import NormalizedHealthReader
+from .storage import build_health_reader
 from .xiaomi import XiaomiHealthClient
 
 
@@ -666,8 +667,17 @@ def run(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        print("Supabase is required for cycle refresh.", file=sys.stderr)
+    try:
+        reader = build_health_reader(settings, supabase_cls=NormalizedHealthReader)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if reader is None:
+        print(
+            "Storage backend is required for cycle refresh "
+            "(configure DATABASE_URL or Supabase).",
+            file=sys.stderr,
+        )
         return 2
 
     tz_name = os.getenv("WAKE_TIMEZONE", "Asia/Shanghai")
@@ -679,10 +689,6 @@ def run(args: argparse.Namespace) -> int:
         return 2
 
     creds = load_credentials(settings.credentials_file, settings.region)
-    reader = NormalizedHealthReader(
-        settings.supabase_url,
-        settings.supabase_service_role_key,
-    )
 
     def progress(message: str) -> None:
         print(message, file=sys.stderr, flush=True)

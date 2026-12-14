@@ -19,6 +19,7 @@ from .recent_sync import (
     get_special_health_keys,
     run_recent_sync,
 )
+from .storage import build_health_reader, build_sync_store
 from .sync_store import DirectSupabaseStore
 from .temperature_store import TemperatureAwareStore
 from .wake_report import check_pending_sleep_report
@@ -100,14 +101,13 @@ def _persist_coverage_window(
 def run_sync_now(metric: str | None = None) -> dict[str, object]:
     """Refresh recent Xiaomi data without consuming historical backfill state."""
     settings = load_settings()
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        raise RuntimeError("Supabase is required for synchronization")
+    store = build_sync_store(settings, supabase_cls=TemperatureAwareStore)
+    if store is None:
+        raise RuntimeError(
+            "Storage backend is required for synchronization (configure DATABASE_URL or Supabase)"
+        )
 
     credentials = load_credentials(settings.credentials_file, settings.region)
-    store = TemperatureAwareStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
 
     checked_metrics: set[str] = set()
 
@@ -157,10 +157,9 @@ def run_sync_now(metric: str | None = None) -> dict[str, object]:
     if metric is not None:
         checked = datetime.now(timezone.utc)
         window_start = checked - timedelta(seconds=RECENT_SYNC_WINDOW_SECONDS)
-        reader = NormalizedHealthReader(
-            settings.supabase_url,
-            settings.supabase_service_role_key,
-        )
+        reader = build_health_reader(settings, supabase_cls=NormalizedHealthReader)
+        if reader is None:
+            raise RuntimeError("Storage backend is required for coverage reads")
         local = reader.coverage(
             metric,
             start_at=window_start.isoformat(),
@@ -220,14 +219,13 @@ def run_backfill_range(
     """Re-fetch one discovered Xiaomi metric over an exact historical range."""
     start, end = _parse_range(start_at, end_at)
     settings = load_settings()
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        raise RuntimeError("Supabase is required for synchronization")
+    store = build_sync_store(settings, supabase_cls=TemperatureAwareStore)
+    if store is None:
+        raise RuntimeError(
+            "Storage backend is required for synchronization (configure DATABASE_URL or Supabase)"
+        )
 
     credentials = load_credentials(settings.credentials_file, settings.region)
-    store = TemperatureAwareStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
 
     def on_progress(message: str) -> None:
         match = _RANGE_PROGRESS_RE.match(message)
@@ -584,11 +582,9 @@ def get_default_sync_manager() -> SyncJobManager:
     with _default_sync_manager_lock:
         if _default_sync_manager is None:
             settings = load_settings()
-            store = None
-            if settings.supabase_url and settings.supabase_service_role_key:
-                store = DirectSupabaseStore(
-                    url=settings.supabase_url,
-                    service_role_key=settings.supabase_service_role_key,
-                )
+            try:
+                store = build_sync_store(settings, supabase_cls=DirectSupabaseStore)
+            except ValueError:
+                store = None
             _default_sync_manager = SyncJobManager(job_store=store)
         return _default_sync_manager

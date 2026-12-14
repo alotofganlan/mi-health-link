@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -11,19 +12,20 @@ import httpx
 from .auth import XiaomiLoginError, import_credentials, login_interactive
 from .auto_discovery import AutoDiscoveryRunner, DiscoveryError
 from .config import load_credentials, load_settings
+from .migrate_postgres import (
+    build_parser as build_migrate_parser,
+    run as run_migrate_postgres,
+)
+from .postgres_schema import init_postgres_schema
 from .presets import load_presets
 from .special_discovery import SpecialProbe, default_special_probes, run_special_probes
+from .storage import build_sync_store, resolve_storage_backend
 from .sync_store import DirectSupabaseStore
 from .xiaomi import XiaomiHealthClient
 
 
 def _store_from_settings(settings):
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        return None
-    return DirectSupabaseStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
+    return build_sync_store(settings, supabase_cls=DirectSupabaseStore)
 
 
 def cmd_login(args: argparse.Namespace) -> int:
@@ -61,15 +63,45 @@ def cmd_import_auth(args: argparse.Namespace) -> int:
 
 def cmd_show_config(args: argparse.Namespace) -> int:
     settings = load_settings()
+    try:
+        active_backend = resolve_storage_backend(settings) or "unconfigured"
+    except ValueError:
+        active_backend = "invalid"
     print(json.dumps({
         "region": settings.region,
         "health_host": settings.health_host,
         "credentials_file": str(settings.credentials_file),
+        "storage_backend": active_backend,
+        "postgres_configured": bool(getattr(settings, "database_url", None)),
         "supabase_configured": bool(
             settings.supabase_url and settings.supabase_service_role_key
         ),
         "user_agent": settings.user_agent,
     }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_init_db(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    dsn = (
+        args.dsn
+        or (os.getenv("MIGRATION_DATABASE_URL") or "").strip()
+        or getattr(settings, "database_url", None)
+        or ""
+    ).strip()
+    if not dsn:
+        print(
+            "PostgreSQL MIGRATION_DATABASE_URL, DATABASE_URL, or --dsn "
+            "is required to initialize the database.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        init_postgres_schema(dsn)
+    except Exception as exc:
+        print(f"Database initialization failed: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps({"status": "ok", "backend": "postgres"}, ensure_ascii=False))
     return 0
 
 
@@ -89,9 +121,17 @@ def _run_probe(path: str, payload: dict, record_type: str, save: bool) -> int:
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     if save:
-        store = _store_from_settings(settings)
+        try:
+            store = _store_from_settings(settings)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         if store is None:
-            print("Supabase is not configured; response was not saved.", file=sys.stderr)
+            print(
+                "Storage backend is not configured (configure DATABASE_URL or Supabase); "
+                "response was not saved.",
+                file=sys.stderr,
+            )
             return 2
         store.save_raw(record_type=record_type, payload=out)
         print(f"Saved diagnostic raw response as record_type={record_type!r}.", file=sys.stderr)
@@ -110,10 +150,15 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
 def cmd_discover(args: argparse.Namespace) -> int:
     settings = load_settings()
-    store = _store_from_settings(settings)
+    try:
+        store = _store_from_settings(settings)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if store is None:
         print(
-            "Supabase is required for discovery state and normalized storage.",
+            "Storage backend is required for discovery state and normalized storage "
+            "(configure DATABASE_URL or Supabase).",
             file=sys.stderr,
         )
         return 2
@@ -176,9 +221,17 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 def cmd_explore_special(args: argparse.Namespace) -> int:
     settings = load_settings()
-    store = _store_from_settings(settings)
+    try:
+        store = _store_from_settings(settings)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if store is None:
-        print("Supabase is required to preserve special-endpoint raw payloads.", file=sys.stderr)
+        print(
+            "Storage backend is required to preserve special-endpoint raw payloads "
+            "(configure DATABASE_URL or Supabase).",
+            file=sys.stderr,
+        )
         return 2
 
     end_time = args.end_time if args.end_time is not None else int(time.time())
@@ -270,6 +323,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("show-config")
     s.set_defaults(func=cmd_show_config)
+
+    s = sub.add_parser(
+        "init-db",
+        help="Apply the standalone PostgreSQL bootstrap schema idempotently.",
+    )
+    s.add_argument("--dsn", default=None, help="PostgreSQL connection URI; defaults to DATABASE_URL.")
+    s.set_defaults(func=cmd_init_db)
+
+    s = sub.add_parser(
+        "migrate-postgres",
+        help="Read-only migration and verification from Supabase into PostgreSQL.",
+        parents=[build_migrate_parser()],
+        add_help=False,
+    )
+    s.set_defaults(func=run_migrate_postgres)
 
     s = sub.add_parser("probe")
     s.add_argument("--path", required=True)

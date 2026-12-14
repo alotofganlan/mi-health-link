@@ -1,0 +1,70 @@
+{
+  "realm": "mi-health-link",
+  "enabled": true,
+  "displayName": "Xiaomi Health MCP",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": true,
+  "defaultSignatureAlgorithm": "RS256",
+  "accessTokenLifespan": 900,
+  "clientScopes": [
+    {
+      "name": "mcp-health-audience",
+      "description": "Adds the exact MCP_PUBLIC_URL to the JWT aud claim (replace health.example.com before import).",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "mcp-resource-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "https://health.example.com/mcp",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "defaultDefaultClientScopes": [
+    "profile",
+    "mcp-health-audience"
+  ],
+  "clients": [
+    {
+      "clientId": "mi-health-link-mcp-client",
+      "name": "Xiaomi Health MCP Client",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "fullScopeAllowed": false,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "consentRequired": true,
+      "redirectUris": [
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://platform.openai.com/apps-manage/oauth"
+      ],
+      "webOrigins": [],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "defaultClientScopes": [
+        "profile",
+        "mcp-health-audience"
+      ],
+      "optionalClientScopes": []
+    }
+  ]
+}

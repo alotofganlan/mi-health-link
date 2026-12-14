@@ -9,6 +9,7 @@ import httpx
 
 from .config import load_settings
 from .health_records import normalize_data_item
+from .storage import build_sync_store
 from .supabase_store import GENERIC_NORMALIZED_KEYS, SupabaseStore, stable_source_record_id
 from .workout_records import extract_workout_records, workout_table_rows
 
@@ -151,10 +152,14 @@ def _record_id(key: str, item: dict[str, Any], normalized: dict[str, Any]) -> st
 
 def _read_raw_payloads(
     *,
-    client: httpx.Client,
-    store: SupabaseStore,
+    client: httpx.Client | None,
+    store: Any,
     record_type: str,
 ) -> list[Any]:
+    loader = getattr(store, "load_raw_payloads", None)
+    if callable(loader):
+        return loader(record_type, source="xiaomi", descending=False)
+    assert client is not None
     response = client.get(
         f"{store.url.rstrip('/')}/rest/v1/raw_records",
         params={
@@ -170,7 +175,7 @@ def _read_raw_payloads(
     return [row.get("payload") for row in rows if isinstance(row, dict)]
 
 
-def _migrate_workouts(*, client: httpx.Client, store: SupabaseStore) -> int:
+def _migrate_workouts(*, client: httpx.Client | None, store: Any) -> int:
     records: list[dict[str, Any]] = []
 
     for payload in _read_raw_payloads(
@@ -209,7 +214,7 @@ def _migrate_workouts(*, client: httpx.Client, store: SupabaseStore) -> int:
 
 def normalize_saved_s4_history(
     *,
-    store: SupabaseStore,
+    store: Any,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
     """Idempotently migrate verified Xiaomi raw corpus rows into normalized tables.
@@ -221,7 +226,7 @@ def normalize_saved_s4_history(
     progress = progress or (lambda _message: None)
     total_keys = len(NORMALIZED_MIGRATION_KEYS)
 
-    with httpx.Client(timeout=30.0, transport=store.transport) as client:
+    with httpx.Client(timeout=30.0, transport=getattr(store, "transport", None)) as client:
         latest_items: list[dict[str, Any]] = []
         for payload in _read_raw_payloads(
             client=client,
@@ -300,14 +305,18 @@ def normalize_saved_s4_history(
 
 def main() -> None:
     settings = load_settings()
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        print("Supabase is required for normalized migration.", file=sys.stderr)
+    try:
+        store = build_sync_store(settings, supabase_cls=SupabaseStore)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from exc
+    if store is None:
+        print(
+            "Storage backend is required for normalized migration "
+            "(configure DATABASE_URL or Supabase).",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
-
-    store = SupabaseStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
     counts = normalize_saved_s4_history(
         store=store,
         progress=lambda message: print(message, file=sys.stderr, flush=True),

@@ -15,6 +15,7 @@ from .diet_sync import DietSyncRunner
 from .mcp_health_data import NormalizedHealthReader
 from .notifications import XIAOMI_AUTH_EXPIRED_MESSAGE, notify_xiaomi_auth_expired
 from .recent_sync import run_recent_sync
+from .storage import build_health_reader, build_sync_store
 from .temperature_store import TemperatureAwareStore
 from .wake_report import check_pending_sleep_report
 from .workout_sync import WorkoutSyncRunner
@@ -71,14 +72,18 @@ def run(args: argparse.Namespace) -> int:
         return 2
 
     settings = load_settings()
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        print("Supabase is required for automatic synchronization.", file=sys.stderr)
+    try:
+        store = build_sync_store(settings, supabase_cls=TemperatureAwareStore)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
-
-    store = TemperatureAwareStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
+    if store is None:
+        print(
+            "Storage backend is required for automatic synchronization "
+            "(configure DATABASE_URL or Supabase).",
+            file=sys.stderr,
+        )
+        return 2
     creds = load_credentials(settings.credentials_file, settings.region)
 
     def progress(message: str) -> None:
@@ -106,10 +111,12 @@ def run(args: argparse.Namespace) -> int:
                 os.getenv("MI_HEALTH_MENSTRUAL_APK"),
             ):
                 try:
-                    reader = NormalizedHealthReader(
-                        settings.supabase_url,
-                        settings.supabase_service_role_key,
+                    reader = build_health_reader(
+                        settings,
+                        supabase_cls=NormalizedHealthReader,
                     )
+                    if reader is None:
+                        raise RuntimeError("No health reader configured")
                     tz = ZoneInfo(os.getenv("WAKE_TIMEZONE", "Asia/Shanghai"))
                     cycle_refresh = refresh_cycle_cache(
                         client=client,

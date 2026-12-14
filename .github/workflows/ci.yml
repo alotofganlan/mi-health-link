@@ -15,10 +15,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Install PostgreSQL 16 tools for isolated tests
+      - name: Ensure PostgreSQL 16+ tools for isolated tests
         run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-16
-          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          PG_BIN="$(find /usr/lib/postgresql -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$PG_BIN" ] || [ ! -x "$PG_BIN/initdb" ] || [ ! -x "$PG_BIN/pg_ctl" ]; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql-16
+            PG_BIN="/usr/lib/postgresql/16/bin"
+          fi
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+          "$PG_BIN/initdb" --version
       - run: python -m pip install -e ".[dev]"
       - run: PYTHON_DOTENV_DISABLED=1 pytest -q

@@ -82,7 +82,7 @@ def test_mcp_server_disables_client_ip_access_log(monkeypatch) -> None:
     previous_level = httpx_logger.level
     httpx_logger.setLevel(logging.INFO)
     try:
-        mcp_server.main()
+        mcp_server.main([])
     finally:
         configured_level = httpx_logger.level
         httpx_logger.setLevel(previous_level)

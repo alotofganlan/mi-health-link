@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .config import load_settings
 from .report_command import report_command_argv
+from .storage import build_wake_store
 from .wake_store import WakeStore
 from .wake_versions import select_unreported_sleep
 
@@ -153,14 +154,10 @@ def check_pending_sleep_report() -> dict[str, Any]:
     """Run the shared post-sync report check without making sync itself fail."""
     try:
         settings = load_settings()
-        if not settings.supabase_url or not settings.supabase_service_role_key:
-            raise RuntimeError("Supabase is required for sleep report checks")
-        service = SleepReportService(
-            store=WakeStore(
-                settings.supabase_url,
-                settings.supabase_service_role_key,
-            )
-        )
+        store = build_wake_store(settings, supabase_cls=WakeStore)
+        if store is None:
+            raise RuntimeError("Storage backend is required for sleep report checks")
+        service = SleepReportService(store=store)
         return service.check_pending().as_dict()
     except Exception as exc:
         LOG.error("sleep_report check_failed type=%s", type(exc).__name__)

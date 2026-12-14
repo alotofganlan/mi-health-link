@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from .config import load_settings
+from .storage import build_sync_store
 from .sync_store import DirectSupabaseStore
 
 
@@ -181,14 +182,18 @@ def run(args: argparse.Namespace) -> int:
     if not base_url:
         print("Nightscout URL is required via --url or NIGHTSCOUT_URL.", file=sys.stderr)
         return 2
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        print("Supabase is required for Nightscout synchronization.", file=sys.stderr)
+    try:
+        store = build_sync_store(settings, supabase_cls=DirectSupabaseStore)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
-
-    store = DirectSupabaseStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
+    if store is None:
+        print(
+            "Storage backend is required for Nightscout synchronization "
+            "(configure DATABASE_URL or Supabase).",
+            file=sys.stderr,
+        )
+        return 2
     try:
         result = sync_nightscout(
             base_url=base_url,

@@ -4,7 +4,9 @@
 
 Automate、Slack 和自动晨报不是必需项。先确认 GPT 能读取小米健康数据，再决定是否继续配置这些功能。
 
-> 当前项目是单用户架构。每个人应使用自己的 VPS、Supabase 项目、小米账号和 ChatGPT 授权，不要多人共用。
+> 当前项目是单用户架构。每个人应使用自己的 VPS、数据库（自托管 PostgreSQL 或 Supabase）、小米账号和 ChatGPT 授权，不要多人共用。
+>
+> 如果希望**完全不依赖 Supabase**（使用自托管 PostgreSQL + 本地 `stdio` 或 Keycloak 远程 OAuth，或从现有 Supabase 只读迁移并可随时回退），请直接查看 [免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md)。本文档保留原有 Supabase 从零部署路径并保持默认兼容。
 
 ## 需要准备的账号和设备
 

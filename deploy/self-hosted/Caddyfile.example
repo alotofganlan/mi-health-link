@@ -1,0 +1,10 @@
+# Replace health.example.com and auth.example.com with your own domains.
+# Keep PostgreSQL (5432), Keycloak (8080), and MCP (8765) bound to 127.0.0.1 only.
+
+health.example.com {
+    reverse_proxy 127.0.0.1:8765
+}
+
+auth.example.com {
+    reverse_proxy 127.0.0.1:8080
+}

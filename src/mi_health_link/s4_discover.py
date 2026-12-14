@@ -8,6 +8,7 @@ import httpx
 
 from .auto_discovery import AutoDiscoveryRunner, DiscoveryError
 from .config import load_credentials, load_settings
+from .storage import build_sync_store
 from .supabase_store import SupabaseStore
 from .verified_key_probe import WATCH_S4_41MM_VERIFIED_PROBE_KEYS, probe_verified_persist_keys
 from .xiaomi import XiaomiHealthClient
@@ -15,14 +16,18 @@ from .xiaomi import XiaomiHealthClient
 
 def main() -> None:
     settings = load_settings()
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        print("Supabase is required for discovery state and raw payload storage.", file=sys.stderr)
+    try:
+        store = build_sync_store(settings, supabase_cls=SupabaseStore)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from exc
+    if store is None:
+        print(
+            "Storage backend is required for discovery state and raw payload storage "
+            "(configure DATABASE_URL or Supabase).",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
-
-    store = SupabaseStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
     creds = load_credentials(settings.credentials_file, settings.region)
     backfill_start_time = int(time.time()) - 30 * 24 * 60 * 60
 

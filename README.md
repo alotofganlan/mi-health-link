@@ -9,6 +9,7 @@
 | Purpose | Document |
 | --- | --- |
 | 先了解项目能做什么 | 继续阅读本 README |
+| 免 Supabase 自托管（PostgreSQL + stdio / Keycloak OAuth + 迁移核验与回退） | [免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md) |
 | 从全新的 Supabase 和 VPS 开始部署 | [从零部署指南](DEPLOYMENT.md) |
 | 配置手机解锁和位置更新 | [Automate 完整流程](docs/AUTOMATE_FLOW.md) |
 | 让 Slack 自动触发 ChatGPT 晨报 | [Slack 自动触发晨报](docs/SLACK_SETUP.md) |
@@ -50,7 +51,8 @@ ChatGPT 中的 Xiaomi Health 应用
 - 通过 `get_daily_reports` 按需向小米云只读拉取 **8 个键、9 类**每日汇总报告（`sleep`、`heart_rate` 含心率区间、`spo2`、`stress`、`steps`、`calories`、`valid_stand`、`intensity`），单次最多查询 **31 天**（含首尾）；不写入数据库、不改变原有原始查询与同步结构，不猜测字段单位，多天查询自动压缩明细数组；
 - 通过 `get_sleep_summary` 提供兼容小米运动健康规则的每日睡眠汇总（睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签）：默认优先按需读取小米云端每日睡眠报告获取官方评分、分期、生命体征与评估代码（**无需 APK**），仅在云端评分缺失或不可用时按需回退可选离线原生睡眠评分回放（复用 `MI_HEALTH_MENSTRUAL_APK` 与 `.[menstrual-replay]`）或已存评分，并支持可选小米云同龄用户评分对比；未配置或不可用时自动安全降级；
 - 生成包含昨晚睡眠、昨日健康、天气和趋势信息的晨报；
-- 通过 OAuth 限制只有指定的 Supabase 用户能够连接 MCP；
+- 通过 OAuth 限制只有指定的单用户主体（`MCP_ALLOWED_SUBJECT`）能够连接远程 MCP，支持自托管 PostgreSQL + Keycloak（或兼容 OIDC/OAuth 2.1 授权服务）以及本地 `stdio` 模式，同时保留原 Supabase 存储与鉴权默认兼容；
+- 提供只读源库迁移工具（`mi-health-link migrate-postgres`）与一致性核验，支持平滑迁移至自托管 PostgreSQL 及受控回退；
 - 可选接入 Nightscout、手机位置、Automate 和 Slack。
 
 小米在不同地区、设备和账号上返回的字段并不完全相同。小米 App 中显示某项数据，也不代表云端接口一定会返回同样的内容。项目会区分“没有数据”和“同步失败”，避免把接口错误当成零值。
@@ -269,6 +271,7 @@ gitleaks dir . --redact
 
 ## 相关文档
 
+- [免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md)：独立 PostgreSQL 建表、本地 `stdio`、Keycloak 自托管远程 OAuth、只读迁移核验与回退步骤；
 - [从零部署指南](DEPLOYMENT.md)：Supabase、VPS、OAuth、ChatGPT 和自动晨报的完整步骤；
 - [项目现状](PROJECT_STATUS.md)：已经完成、部分完成和尚未实现的功能；
 - [变更说明](CHANGELOG.md)：公开版本的重要变更记录（41 项指标、周期回放限制与公开 CI 收敛）；

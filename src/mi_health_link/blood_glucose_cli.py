@@ -20,6 +20,8 @@ from .blood_glucose import (
     write_manual_blood_glucose,
 )
 from .config import Settings, load_credentials, load_settings
+from .postgres_store import PostgresStore
+from .storage import build_sync_store, resolve_storage_backend
 from .sync_store import DirectSupabaseStore
 from .xiaomi import XiaomiHealthClient
 
@@ -95,20 +97,25 @@ def load_latest_nightscout_samples(
 ) -> list[LatestNightscoutSample]:
     if count <= 0:
         raise ValueError("count must be positive")
-    headers = _supabase_headers(settings)
-    with httpx.Client(timeout=30.0, transport=transport) as client:
-        response = client.get(
-            f"{settings.supabase_url.rstrip('/')}/rest/v1/glucose_samples",
-            params={
-                "select": "measured_at,glucose_mmol_l",
-                "source": "eq.nightscout",
-                "order": "measured_at.desc",
-                "limit": str(count),
-            },
-            headers=headers,
+    if resolve_storage_backend(settings) == "postgres":
+        rows = PostgresStore(dsn=str(settings.database_url)).load_latest_nightscout_glucose_rows(
+            count
         )
-        response.raise_for_status()
-        rows = response.json()
+    else:
+        headers = _supabase_headers(settings)
+        with httpx.Client(timeout=30.0, transport=transport) as client:
+            response = client.get(
+                f"{settings.supabase_url.rstrip('/')}/rest/v1/glucose_samples",
+                params={
+                    "select": "measured_at,glucose_mmol_l",
+                    "source": "eq.nightscout",
+                    "order": "measured_at.desc",
+                    "limit": str(count),
+                },
+                headers=headers,
+            )
+            response.raise_for_status()
+            rows = response.json()
 
     if not isinstance(rows, list) or len(rows) < count:
         raise ValueError(f"At least {count} Nightscout glucose samples are required")
@@ -127,6 +134,8 @@ def load_current_wearable_sid(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> str:
+    if resolve_storage_backend(settings) == "postgres":
+        return PostgresStore(dsn=str(settings.database_url)).load_current_wearable_sid()
     headers = _supabase_headers(settings)
     with httpx.Client(timeout=30.0, transport=transport) as client:
         response = client.get(
@@ -202,8 +211,9 @@ def summarize_cgm_rows(rows: list[dict]) -> dict[str, object]:
 
 
 def record_cgm_inspection(settings: Settings, summary: dict[str, object]) -> None:
-    if not settings.supabase_url or not settings.supabase_service_role_key:
-        raise ValueError("Supabase configuration is required")
+    store = build_sync_store(settings, supabase_cls=DirectSupabaseStore)
+    if store is None:
+        raise ValueError("Storage configuration is required")
 
     checked_at = datetime.now(timezone.utc)
     all_timestamps = [
@@ -218,10 +228,6 @@ def record_cgm_inspection(settings: Settings, summary: dict[str, object]) -> Non
         else None
     )
     detail = {"kind": "cgm_readonly_inspect_v1", **summary}
-    store = DirectSupabaseStore(
-        url=settings.supabase_url,
-        service_role_key=settings.supabase_service_role_key,
-    )
     store._update_sync_state(
         "blood_sugar",
         source_checked_at=checked_at.isoformat(),
