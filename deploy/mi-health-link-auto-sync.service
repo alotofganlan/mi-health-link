@@ -1,5 +1,5 @@
 [Unit]
-Description=Xiaomi Health recent data synchronization
+Description=Mi Health Link recent data synchronization
 After=network-online.target
 Wants=network-online.target
 

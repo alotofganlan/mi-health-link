@@ -1,8 +1,8 @@
 # mi-health-link
 
-这是一个自托管的小米运动健康同步项目。它会把你的小米健康数据定期保存到自己的 Supabase 数据库，并在 ChatGPT 中添加一个名为 `Xiaomi Health` 的自定义 MCP 应用。连接完成后，你可以直接让 GPT 查询睡眠、活动、心率、锻炼和经期记录，也可以让它比较最近 7 天或 30 天的变化。
+`mi-health-link`（显示名：**Mi Health Link**）是一个自托管的小米运动健康同步与 MCP 服务项目。它会把你的小米健康数据定期保存到自己的数据库（支持独立自托管 PostgreSQL 16+，也兼容原有 Supabase），并在 MCP 客户端或 ChatGPT 中添加一个名为 `Mi Health Link` 的自定义 MCP 应用（支持本地 `stdio` 或 Keycloak / Supabase OAuth 2.1 远程连接）。连接完成后，你可以直接让助手查询睡眠、活动、心率、锻炼和经期记录，也可以比较最近 7 天或 30 天的变化。
 
-项目目前按单用户方式设计。每位使用者需要准备自己的小米账号、Supabase 项目、VPS 和 ChatGPT 授权。它不是小米官方项目，也不能代替医疗诊断或避孕建议。
+项目目前按单用户方式设计，**不强依赖 Supabase**：本机使用只需自己的小米账号与自托管 PostgreSQL（通过 `stdio` 直连）；远程接入 ChatGPT 则需准备自己的小米账号、VPS、公网 HTTPS 域名，以及自托管 PostgreSQL + Keycloak（或传统 Supabase 项目）与 ChatGPT 授权。它不是小米官方项目，也不能代替医疗诊断或避孕建议。
 
 ## 我应该看哪份文档
 
@@ -28,16 +28,16 @@
 ```text
 小米运动健康账号
         ↓
-VPS 定期从小米云同步数据
+VPS / 本机定期从小米云同步数据
         ↓
-自己的 Supabase 数据库
+自己的数据库（自托管 PostgreSQL 或 Supabase）
         ↓
-VPS 上的 Xiaomi Health MCP 服务
+Mi Health Link MCP 服务（远程 OAuth HTTP 或本地 stdio）
         ↓
-ChatGPT 中的 Xiaomi Health 应用
+ChatGPT 或本地客户端中的 Mi Health Link 应用
 ```
 
-这里的 MCP 是 ChatGPT 调用外部工具的一种协议。这个项目提供 MCP 服务，ChatGPT 通过它查询你的健康数据。Supabase 同时负责保存数据和处理登录授权；小米凭据、Supabase Secret key 等敏感信息只保存在 VPS 上，不会交给 ChatGPT。
+这里的 MCP 是 ChatGPT 及本地客户端调用外部工具的一种协议。这个项目提供 `Mi Health Link` MCP 服务，由自托管 PostgreSQL + Keycloak（或本地 `stdio`、或兼容的 Supabase）负责数据保存与登录授权；小米凭据、数据库密码或 Supabase Secret key 等敏感信息只保存在你自己的服务器或本机，不会交给 ChatGPT。
 
 ## 目前可以做什么
 
@@ -70,17 +70,17 @@ ChatGPT 中的 Xiaomi Health 应用
 ## 部署前需要准备
 
 - 一个已经产生健康记录的小米账号；
-- 一个 [Supabase](https://supabase.com/) 账号；
-- 一台 Ubuntu VPS；
-- 一个指向 VPS、能够使用 HTTPS 的域名；
-- 一个支持自定义 MCP 应用或开发者模式的 ChatGPT 账号或工作区；
+- 一个自己的数据库与授权方案（二选一）：
+  - **免 Supabase 自托管（推荐）**：PostgreSQL 16+（本地 `stdio` 无需 OAuth，远程接入可搭配 Keycloak），详见[免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md)；
+  - **传统 Supabase 兼容路径**：一个 [Supabase](https://supabase.com/) 账号，详见[从零部署指南](DEPLOYMENT.md)；
+- 若需远程接入 ChatGPT：一台 Ubuntu VPS、一个指向 VPS 并支持 HTTPS 的域名，以及支持自定义 MCP 应用或开发者模式的 ChatGPT 账号或工作区；
 - 能够通过 SSH 登录 VPS，并执行基本的 Linux 命令。
 
-如果只想在 ChatGPT 中主动查询数据，不需要安装 Automate，也不需要 Slack。它们只用于手机解锁检测、位置更新和自动晨报。
+如果只想在 ChatGPT 或本地客户端中主动查询数据，不需要安装 Automate，也不需要 Slack。它们只用于手机解锁检测、位置更新和自动晨报。
 
 ## 从零部署
 
-完整操作请看[从零部署指南](DEPLOYMENT.md)。下面先说明整个过程，方便你判断每一步在做什么。
+若采用免 Supabase 自托管（PostgreSQL + `stdio` / Keycloak），请直接查看[免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md)。下方以传统 Supabase 路径为例概览完整过程（详细步骤见[从零部署指南](DEPLOYMENT.md)），方便你判断每一步在做什么。
 
 ### 1. 创建 Supabase 项目
 
@@ -128,17 +128,17 @@ chmod 600 .env xiaomi-credentials.json
 
 这里使用 OAuth 是为了让 ChatGPT 获得访问 MCP 的短期授权。ChatGPT 不需要、也不应该知道 Supabase Secret key。
 
-### 6. 把 Xiaomi Health 添加到 ChatGPT
+### 6. 把 Mi Health Link 添加到 ChatGPT
 
 在 ChatGPT 的应用设置中启用开发者模式，然后创建自定义应用：
 
 ```text
-名称：Xiaomi Health
+名称：Mi Health Link
 MCP 地址：https://你的域名/mcp
 认证方式：OAuth
 ```
 
-完成登录和工具扫描后，新建一个对话，选择 `Xiaomi Health`，先尝试：
+完成登录和工具扫描后，新建一个对话，选择 `Mi Health Link`，先尝试：
 
 ```text
 列出你现在可以读取的健康指标。
@@ -165,7 +165,7 @@ ChatGPT 能否创建自定义 MCP 应用取决于套餐、工作区角色和管�
 ```text
 监听这个 Slack 频道的新消息。只有消息包含“Xiaomi Health morning report ready”时才继续，否则忽略。
 
-从消息中读取 report_id 和 report_kind，并调用 Xiaomi Health MCP 的 get_morning_context(report_id)。逐项检查返回内容和 data_coverage 后生成中文晨报。已有数据正常分析；partial 或 sync_failed 只表示覆盖可能不完整，不代表所有字段都不存在。不要猜测缺失数据、坐标、天气或健康值，也不要重复等待同一个 report_id 更新。
+从消息中读取 report_id 和 report_kind，并调用 Mi Health Link MCP 的 get_morning_context(report_id)。逐项检查返回内容和 data_coverage 后生成中文晨报。已有数据正常分析；partial 或 sync_failed 只表示覆盖可能不完整，不代表所有字段都不存在。不要猜测缺失数据、坐标、天气或健康值，也不要重复等待同一个 report_id 更新。
 
 晨报回复在 ChatGPT 中。不要把完整健康内容重新发送到 Slack；Slack 只保留固定触发语、report_id、report_kind 和标题。
 ```
@@ -194,7 +194,7 @@ Nightscout 在这里是动态血糖仪和本项目之间的数据来源，Supaba
 
 ## 在 ChatGPT 中怎么用
 
-查询新日期或新指标时，在该条消息中选择或提及 `Xiaomi Health`。例如：
+查询新日期或新指标时，在该条消息中选择或提及 `Mi Health Link`。例如：
 
 ```text
 整理昨天的睡眠、步数、心率、压力和锻炼情况。没有数据的项目不要猜。
@@ -257,7 +257,7 @@ gitleaks dir . --redact
 
 ## 隐私和安全
 
-健康数据保存在你自己的 Supabase 项目中。MCP 服务会检查 OAuth token、scope 和允许登录的用户 UUID；数据库中的健康表不会直接开放给 ChatGPT。
+健康数据保存在你自己的 PostgreSQL 或 Supabase 数据库中。远程 MCP 服务会检查 OAuth token、scope 和允许登录的用户 UUID；数据库中的健康表不会直接开放给 ChatGPT。
 
 ### 什么是“原始健康 JSON”
 

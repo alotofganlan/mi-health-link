@@ -1,6 +1,6 @@
 # Automate 完整流程：解锁触发晨报与按距离更新位置
 
-这份文档说明如何在 Android 的 [Automate](https://llamalab.com/automate/) 中，从零搭建 Xiaomi Health Sync 的手机端 Flow。
+这份文档说明如何在 Android 的 [Automate](https://llamalab.com/automate/) 中，从零搭建 Mi Health Link（`mi-health-link`）的手机端 Flow。
 
 最终 Flow 使用两个独立的 HTTP 接口：
 
@@ -127,7 +127,7 @@ WAKE_PROBE_DEVICE=primary_phone
 
 类别：`Flow` → `Flow beginning`
 
-- Title：`Xiaomi Health morning trigger`
+- Title：`Mi Health Link morning trigger`
 - Flow 只能手工启动一个实例。
 - `OK` 连接 Block 2。
 

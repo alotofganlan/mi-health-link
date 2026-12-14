@@ -246,7 +246,7 @@ def create_self_hosted_oauth_mcp_app(
         _required_env("DATABASE_URL")
     )
     server = MCPServer(
-        "Xiaomi Health",
+        "Mi Health Link",
         token_verifier=provider,
         auth=AuthSettings(
             issuer_url=AnyHttpUrl(settings.oauth_issuer_url),

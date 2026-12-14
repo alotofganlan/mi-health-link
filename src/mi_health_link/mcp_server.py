@@ -978,7 +978,7 @@ def create_stdio_mcp_server(
     resolved = settings or load_local_mcp_settings()
     manager = sync_manager or (None if sync_runner is not None else get_default_sync_manager())
     mcp = MCPServer(
-        "Xiaomi Health",
+        "Mi Health Link",
         description="Private normalized health data access plus Xiaomi synchronization tools.",
     )
     _register_mcp_tools(
@@ -1010,7 +1010,7 @@ def create_mcp_server(
     verifier = token_verifier or JWTTokenVerifier(settings)
     manager = sync_manager or (None if sync_runner is not None else get_default_sync_manager())
     mcp = MCPServer(
-        "Xiaomi Health",
+        "Mi Health Link",
         description="Private normalized health data access plus Xiaomi synchronization tools.",
         token_verifier=verifier,
         auth=AuthSettings(

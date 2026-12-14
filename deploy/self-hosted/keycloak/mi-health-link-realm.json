@@ -1,7 +1,7 @@
 {
   "realm": "mi-health-link",
   "enabled": true,
-  "displayName": "Xiaomi Health MCP",
+  "displayName": "Mi Health Link",
   "sslRequired": "external",
   "registrationAllowed": false,
   "loginWithEmailAllowed": true,
@@ -42,7 +42,7 @@
   "clients": [
     {
       "clientId": "mi-health-link-mcp-client",
-      "name": "Xiaomi Health MCP Client",
+      "name": "Mi Health Link MCP Client",
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": true,

@@ -372,9 +372,27 @@ def test_remote_http_oauth_discovery_authorized_call_and_all_rejections_without_
                     assert resp.status_code in (401, 403), f"{case_name} returned {resp.status_code}"
                     assert spy.query_calls == 0, f"{case_name} leaked a database query!"
 
-                # 4. Valid Keycloak RS256 token succeeds and reads real PostgreSQL data
+                # 4. Valid Keycloak RS256 token succeeds, exposes Mi Health Link display name,
+                #    and reads real PostgreSQL data
                 valid_token = _mint_jwt(rsa_sig, aud=[MCP_PUBLIC_URL, "account"])
                 auth_headers = {**mcp_headers, "Authorization": f"Bearer {valid_token}"}
+                init_resp = await client.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 0,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "clientInfo": {"name": "pytest-http-client", "version": "1.0"},
+                        },
+                    },
+                    headers=auth_headers,
+                )
+                assert init_resp.status_code == 200
+                assert init_resp.json()["result"]["serverInfo"]["name"] == "Mi Health Link"
+
                 ok_resp = await client.post("/mcp", json=mcp_tool_call_body, headers=auth_headers)
                 assert ok_resp.status_code == 200
                 payload = ok_resp.json()
@@ -433,7 +451,7 @@ def test_local_stdio_mcp_works_without_supabase_over_real_subprocess_and_postgre
         })
         init_resp = recv()
         assert init_resp["id"] == 1
-        assert init_resp["result"]["serverInfo"]["name"] == "Xiaomi Health"
+        assert init_resp["result"]["serverInfo"]["name"] == "Mi Health Link"
 
         send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
 
@@ -511,3 +529,20 @@ def test_mcp_main_loads_dotenv_before_selecting_transport(
         httpx_logger.setLevel(prev_httpx_level)
         httpcore_logger.setLevel(prev_httpcore_level)
     assert ran == ["stdio"]
+
+
+def test_keycloak_realm_template_uses_mi_health_link_display_names_and_placeholders() -> None:
+    realm_path = (
+        Path(__file__).resolve().parents[1]
+        / "deploy"
+        / "self-hosted"
+        / "keycloak"
+        / "mi-health-link-realm.json"
+    )
+    realm = json.loads(realm_path.read_text(encoding="utf-8"))
+    assert realm["realm"] == "mi-health-link"
+    assert realm["displayName"] == "Mi Health Link"
+    assert realm["clients"][0]["clientId"] == "mi-health-link-mcp-client"
+    assert realm["clients"][0]["name"] == "Mi Health Link MCP Client"
+    aud_mapper = realm["clientScopes"][0]["protocolMappers"][0]
+    assert aud_mapper["config"]["included.custom.audience"] == "https://health.example.com/mcp"

@@ -1,6 +1,6 @@
 # 从零部署：在 ChatGPT 中使用小米运动健康
 
-这份教程会带你从一个空的 Supabase 项目开始，直到 ChatGPT 中出现可以正常使用的 `Xiaomi Health` 插件。请按顺序完成每一步；每一节都会说明需要填写什么，以及正常情况下会看到什么。
+这份教程会带你从一个空的 Supabase 项目开始，直到 ChatGPT 中出现可以正常使用的 `Mi Health Link` 插件。请按顺序完成每一步；每一节都会说明需要填写什么，以及正常情况下会看到什么。
 
 Automate、Slack 和自动晨报不是必需项。先确认 GPT 能读取小米健康数据，再决定是否继续配置这些功能。
 
@@ -37,7 +37,7 @@ Automate、Slack 和自动晨报不是必需项。先确认 GPT 能读取小米�
 5. 选择离 VPS 较近、且符合你隐私需求的区域。
 6. 等待项目初始化完成。
 
-这个项目会把健康数据保存在 Supabase，并用 Supabase 账号确认“正在连接插件的人是你”。部署完成后，你在 ChatGPT 里看到和使用的是 `Xiaomi Health` 插件；Supabase 是插件背后的数据库和登录服务。
+这个项目会把健康数据保存在 Supabase，并用 Supabase 账号确认“正在连接插件的人是你”。部署完成后，你在 ChatGPT 里看到和使用的是 `Mi Health Link` 插件；Supabase 是插件背后的数据库和登录服务。
 
 Supabase 官方也建议从 Dashboard 创建项目，再通过 SQL Editor 建表。[查看 Supabase 项目入门说明](https://supabase.com/docs/guides/getting-started/quickstarts/nextjs#create-a-supabase-project)
 
@@ -299,7 +299,7 @@ curl --fail https://<PUBLIC_HOST>/.well-known/oauth-protected-resource/mcp
 
 ## 第 8 步：在 Supabase 启用 OAuth 2.1 Server
 
-Supabase Auth 会显示插件的登录和授权页面。你登录后，ChatGPT 获得的是访问 `Xiaomi Health` 插件的权限，不是数据库服务器密钥。
+Supabase Auth 会显示插件的登录和授权页面。你登录后，ChatGPT 获得的是访问 `Mi Health Link` 插件的权限，不是数据库服务器密钥。
 
 ### 8.1 设置 Site URL
 
@@ -344,9 +344,9 @@ Supabase 官方的 OAuth Server 和 MCP 认证说明：
 - [启用 OAuth 2.1 Server](https://supabase.com/docs/guides/auth/oauth-server/getting-started)
 - [为 MCP 配置 Supabase Auth](https://supabase.com/docs/guides/auth/oauth-server/mcp-authentication)
 
-## 第 9 步：在 ChatGPT 中连接 Xiaomi Health
+## 第 9 步：在 ChatGPT 中连接 Mi Health Link
 
-这一步会把前面部署好的服务添加到 ChatGPT。你在 ChatGPT 中使用的是 `Xiaomi Health` 插件；插件通过你的 VPS 读取 Supabase 中的健康数据，并在需要时触发新的小米同步。
+这一步会把前面部署好的服务添加到 ChatGPT。你在 ChatGPT 中使用的是 `Mi Health Link` 插件；插件通过你的 VPS 读取 Supabase 中的健康数据，并在需要时触发新的小米同步。
 
 ### 9.1 先确认账号支持
 
@@ -370,11 +370,11 @@ ChatGPT 的自定义 MCP 应用和开发者模式会受到套餐、工作区角�
 
 然后：
 
-1. 名称填写 `Xiaomi Health`；
+1. 名称填写 `Mi Health Link`；
 2. MCP endpoint 填写 `https://<PUBLIC_HOST>/mcp`；
 3. 选择 OAuth 认证；
 4. 点击 Scan Tools；
-5. 浏览器会跳转到项目提供的 Xiaomi Health 授权页；
+5. 浏览器会跳转到项目提供的 Mi Health Link 授权页；
 6. 使用第 1.4 步创建的 Supabase Auth 邮箱和密码登录；
 7. 检查请求的客户端、回调地址和 scope，再点击允许；
 8. 等待工具扫描完成，然后创建应用。
@@ -383,7 +383,7 @@ ChatGPT 的自定义 MCP 应用和开发者模式会受到套餐、工作区角�
 
 ### 9.3 在对话中验证
 
-新建对话，从工具或应用菜单选择 Xiaomi Health。先输入：
+新建对话，从工具或应用菜单选择 Mi Health Link。先输入：
 
 ```text
 列出可用的健康指标。
@@ -397,7 +397,7 @@ ChatGPT 的自定义 MCP 应用和开发者模式会受到套餐、工作区角�
 
 如果一切正常，你会看到：
 
-- ChatGPT 能看到 Xiaomi Health 工具；
+- ChatGPT 能看到 Mi Health Link 工具；
 - 授权后不再返回 401；
 - 查询结果来自你自己的数据；
 - 日志中没有出现其他用户 UUID。

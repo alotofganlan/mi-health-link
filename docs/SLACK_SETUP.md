@@ -2,7 +2,7 @@
 
 这份文档说明如何让 VPS 在发现新的主睡眠后，通过 Slack 通知 ChatGPT 生成晨报。
 
-Slack 在这里不保存完整晨报。VPS 只发送一条包含 `report_id`、报告类型和固定触发语的短消息；ChatGPT 收到后，再通过 Xiaomi Health MCP 的 `get_morning_context(report_id)` 读取睡眠、昨日健康、趋势、周期、天气和数据覆盖状态。
+Slack 在这里不保存完整晨报。VPS 只发送一条包含 `report_id`、报告类型和固定触发语的短消息；ChatGPT 收到后，再通过 Mi Health Link MCP 的 `get_morning_context(report_id)` 读取睡眠、昨日健康、趋势、周期、天气和数据覆盖状态。
 
 这部分完全可选。如果你只想在 ChatGPT 中主动查询健康数据，可以不配置 Slack。
 
@@ -112,7 +112,7 @@ Xiaomi Health morning report ready
 
 - 忽略不包含该文本的其他消息；
 - 从消息中读取 `report_id` 和 `report_kind`；
-- 调用 Xiaomi Health MCP 的 `get_morning_context(report_id)`；
+- 调用 Mi Health Link MCP 的 `get_morning_context(report_id)`；
 - 检查 `data_coverage`，已有数据可以报告，缺失或部分覆盖必须明确说明；
 - 不根据 Slack 消息猜测健康数据、天气或位置；
 - 把生成的晨报回复到 ChatGPT，而不是把完整健康内容重新发到 Slack。
@@ -123,14 +123,14 @@ Xiaomi Health morning report ready
 监听这个 Slack 频道的新消息。只有消息包含
 “Xiaomi Health morning report ready”时才继续。
 
-读取消息中的 report_id 和 report_kind，调用 Xiaomi Health MCP 的
+读取消息中的 report_id 和 report_kind，调用 Mi Health Link MCP 的
 get_morning_context(report_id)。核验 data_coverage 后生成中文晨报。
 已有数据正常汇报；partial 或 sync_failed 表示覆盖可能不完整，不代表
 所有字段都不存在。不要猜测缺失数据，也不要从 Slack 消息推断坐标、
 天气或健康值。忽略不包含固定触发语的消息。
 ```
 
-创建完成后，确认任务所用的 ChatGPT 账号已经连接 Xiaomi Health MCP 和 Slack，并能访问目标频道。
+创建完成后，确认任务所用的 ChatGPT 账号已经连接 Mi Health Link MCP 和 Slack，并能访问目标频道。
 
 ## 7. 测试顺序
 

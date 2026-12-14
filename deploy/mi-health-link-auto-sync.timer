@@ -1,5 +1,5 @@
 [Unit]
-Description=Run Xiaomi Health synchronization every 15 minutes
+Description=Run Mi Health Link synchronization every 15 minutes
 
 [Timer]
 OnBootSec=2min
