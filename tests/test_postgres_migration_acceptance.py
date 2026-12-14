@@ -17,18 +17,20 @@ import sys
 import tempfile
 import time
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 import dotenv
 import httpx
 import jwt
+import mcp.server.auth.handlers.token as mcp_token_handler
+import mcp.server.auth.middleware.bearer_auth as mcp_bearer_auth
 import psycopg
 import pytest
 
 import mi_health_link.config as mhl_config
 import mi_health_link.mcp_config as mhl_mcp_config
-from mi_health_link.mcp_auth import JWTTokenVerifier
 from mi_health_link.mcp_config import load_mcp_settings
 from mi_health_link.mcp_health_data import NormalizedHealthReader
 from mi_health_link.mcp_server import create_mcp_app, create_stdio_mcp_server
@@ -43,12 +45,22 @@ from mi_health_link.postgres_schema import (
     init_postgres_schema,
     serialize_pg_row,
 )
+from mi_health_link.self_hosted_oauth import (
+    SelfHostedOAuthConfigError,
+    SelfHostedOAuthProvider,
+    create_self_hosted_oauth_mcp_app,
+    load_self_hosted_oauth_settings,
+)
+from mi_health_link.storage import resolve_storage_backend
 
 
 # ---------------------------------------------------------------------------
 # Constants & canonical mock fixtures
 # ---------------------------------------------------------------------------
 
+# Fixed deterministic clock deliberately 11+ months before wall clock so any
+# verifier accidentally falling back to PyJWT's system clock fails immediately.
+FIXED_CLOCK_START = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 QUERY_WINDOW_START = "2026-01-01T00:00:00Z"
 QUERY_WINDOW_END = "2026-01-01T01:00:00Z"
 NEXT_DAY_WINDOW_START = "2026-01-02T00:00:00Z"
@@ -61,18 +73,12 @@ MOCK_LEGACY_PUBLISHABLE_KEY = "sb_publishable_mock_acceptance_only"
 MOCK_LEGACY_SERVICE_ROLE_KEY = "sb_secret_mock_acceptance_do_not_leak"
 MOCK_LEGACY_KID = "legacy-mock-key-1"
 
-MOCK_KEYCLOAK_ORIGIN = "https://mock-keycloak.invalid"
-MOCK_KEYCLOAK_ISSUER = f"{MOCK_KEYCLOAK_ORIGIN}/realms/mi-health-link"
-MOCK_KEYCLOAK_AUTH_URL = f"{MOCK_KEYCLOAK_ISSUER}/protocol/openid-connect/auth"
-MOCK_KEYCLOAK_TOKEN_URL = f"{MOCK_KEYCLOAK_ISSUER}/protocol/openid-connect/token"
-MOCK_KEYCLOAK_JWKS_URL = f"{MOCK_KEYCLOAK_ISSUER}/protocol/openid-connect/certs"
-MOCK_KEYCLOAK_KID_SIG = "kc-acceptance-rs256"
-MOCK_KEYCLOAK_KID_ENC = "kc-acceptance-enc"
-
-MCP_ORIGIN = "https://health.example.test"
-MCP_PUBLIC_URL = f"{MCP_ORIGIN}/mcp"
-KEYCLOAK_CLIENT_ID = "mi-health-link-acceptance-client"
-KEYCLOAK_REDIRECT_URI = "https://client.example.test/callback"
+SELF_HOSTED_ORIGIN = "https://health.example.test"
+SELF_HOSTED_PUBLIC_URL = f"{SELF_HOSTED_ORIGIN}/mcp"
+SELF_HOSTED_ISSUER_URL = SELF_HOSTED_ORIGIN
+SELF_HOSTED_CLIENT_ID = "mi-health-link-acceptance-client"
+SELF_HOSTED_REDIRECT_URI = "https://client.example.test/callback"
+SELF_HOSTED_KID = "self-hosted-key-1"
 
 ACCEPTED_TABLES: tuple[str, ...] = ("health_records", "heart_rate_samples")
 HEALTH_RECORDS_BUSINESS_FIELDS: tuple[str, ...] = (
@@ -181,6 +187,42 @@ def make_standard_snapshot() -> dict[str, list[dict[str, Any]]]:
         "health_records": [make_record_a(), make_record_b()],
         "heart_rate_samples": [make_record_h()],
     }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic injectable clock (NEVER patches jwt.api_jwt.datetime)
+# ---------------------------------------------------------------------------
+
+
+class FrozenClock:
+    def __init__(self, initial: datetime) -> None:
+        self._current = initial.astimezone(timezone.utc)
+
+    def now(self) -> datetime:
+        return self._current
+
+    def timestamp(self) -> float:
+        return self._current.timestamp()
+
+    def advance(self, *, seconds: float) -> None:
+        self._current = self._current + timedelta(seconds=seconds)
+
+
+class _SDKTimeProxy:
+    """Only feeds the injected clock to third-party mcp SDK time.time() checks.
+
+    PyJWT's datetime is intentionally NEVER monkeypatched so SelfHostedOAuthProvider
+    must enforce expiry/nbf/iat against its own unified clock callable.
+    """
+
+    def __init__(self, clock: FrozenClock) -> None:
+        self._clock = clock
+
+    def time(self) -> float:
+        return self._clock.timestamp()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +387,7 @@ def assert_query_results_match(
 
 
 # ---------------------------------------------------------------------------
-# Ephemeral PostgreSQL 16 (Unix domain socket only, zero TCP ports)
+# Ephemeral PostgreSQL 16 (Unix socket only; full try/finally cleanup guard)
 # ---------------------------------------------------------------------------
 
 
@@ -366,69 +408,80 @@ def ephemeral_pg_cluster(tmp_path_factory: pytest.TempPathFactory):
     initdb = _find_pg_bin("initdb")
     pg_ctl = _find_pg_bin("pg_ctl")
     if not initdb or not pg_ctl:
-        pytest.fail("Local PostgreSQL binaries (initdb/pg_ctl) are required for acceptance tests")
+        pytest.fail(
+            "Local PostgreSQL binaries (initdb/pg_ctl) are required for acceptance tests"
+        )
 
     base = tmp_path_factory.mktemp("pg")
     data_dir = base / "d"
     sock_dir = base / "s"
     log_file = base / "pg.log"
-    sock_dir.mkdir(parents=True, exist_ok=True)
-
-    subprocess.run(
-        [
-            initdb,
-            "-D",
-            str(data_dir),
-            "-U",
-            "postgres",
-            "--auth=trust",
-            "--encoding=UTF8",
-            "--no-locale",
-        ],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    subprocess.run(
-        [
-            pg_ctl,
-            "-D",
-            str(data_dir),
-            "-l",
-            str(log_file),
-            "-o",
-            f"-c listen_addresses='' -k {sock_dir}",
-            "-w",
-            "start",
-        ],
-        check=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-    dsn = f"postgresql://postgres@/postgres?host={quote(str(sock_dir), safe='')}"
-    init_postgres_schema(dsn)
+    started = False
     try:
-        yield {"dsn": dsn, "base": base, "data_dir": data_dir, "sock_dir": sock_dir}
-    finally:
+        sock_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            [pg_ctl, "-D", str(data_dir), "-m", "fast", "-w", "stop"],
-            check=False,
+            [
+                initdb,
+                "-D",
+                str(data_dir),
+                "-U",
+                "postgres",
+                "--auth=trust",
+                "--encoding=UTF8",
+                "--no-locale",
+            ],
+            check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        # Ensure postmaster is completely gone and remove all temp PG files cleanly.
-        assert not (data_dir / "postmaster.pid").exists(), "PostgreSQL postmaster did not exit"
-        shutil.rmtree(base, ignore_errors=False)
+        subprocess.run(
+            [
+                pg_ctl,
+                "-D",
+                str(data_dir),
+                "-l",
+                str(log_file),
+                "-o",
+                f"-c listen_addresses='' -k {sock_dir}",
+                "-w",
+                "start",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        started = True
+        dsn = f"postgresql://postgres@/postgres?host={quote(str(sock_dir), safe='')}"
+        init_postgres_schema(dsn)
+        yield {"dsn": dsn, "base": base, "data_dir": data_dir, "sock_dir": sock_dir}
+    finally:
+        if started or (data_dir / "postmaster.pid").exists():
+            subprocess.run(
+                [pg_ctl, "-D", str(data_dir), "-m", "fast", "-w", "stop"],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert not (data_dir / "postmaster.pid").exists(), (
+                "PostgreSQL postmaster did not exit cleanly"
+            )
+        if base.exists():
+            shutil.rmtree(base, ignore_errors=False)
 
 
 # ---------------------------------------------------------------------------
-# JWT / JWKS helpers & Mock Supabase / Mock Keycloak OIDC servers
+# Ephemeral RSA keys, JWT signing helpers, and Mock Supabase (read-only)
 # ---------------------------------------------------------------------------
 
 
-def _generate_rsa_key() -> rsa.RSAPrivateKey:
-    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def _generate_rsa_key_pair() -> tuple[rsa.RSAPrivateKey, str]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+    return private_key, pem
 
 
 def _rsa_jwk(
@@ -450,21 +503,20 @@ def _pkce_s256(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def _mint_jwt(
+def _sign_jwt(
     private_key: rsa.RSAPrivateKey,
     *,
     kid: str,
     issuer: str,
-    audience: str | list[str],
+    audience: str,
     subject: str,
     scope: str,
-    expires_delta: timedelta = timedelta(minutes=10),
-    azp: str = KEYCLOAK_CLIENT_ID,
+    now_ts: float,
+    ttl_seconds: int = 3600,
+    client_id: str = SELF_HOSTED_CLIENT_ID,
 ) -> str:
-    # Unified real UTC clock: never patches PyJWT's clock so verifier enforces expiry authentically.
-    now = datetime.now(timezone.utc)
-    iat = int(now.timestamp())
-    exp = int((now + expires_delta).timestamp())
+    iat = int(now_ts)
+    exp = iat + ttl_seconds
     return jwt.encode(
         {
             "sub": subject,
@@ -474,7 +526,7 @@ def _mint_jwt(
             "nbf": min(iat, exp),
             "exp": exp,
             "scope": scope,
-            "azp": azp,
+            "client_id": client_id,
         },
         private_key,
         algorithm="RS256",
@@ -489,6 +541,10 @@ class MockSupabaseServer:
     rest_open: bool = True
     jwks_open: bool = True
     fail_on_page: dict[tuple[str, int], int] = field(default_factory=dict)
+    custom_page_responses: dict[tuple[str, int], httpx.Response] = field(
+        default_factory=dict
+    )
+    omit_content_range_total: bool = False
     rest_read_requests: list[httpx.Request] = field(default_factory=list)
     write_requests: list[httpx.Request] = field(default_factory=list)
     jwks_requests: list[httpx.Request] = field(default_factory=list)
@@ -561,14 +617,21 @@ class MockSupabaseServer:
                 limit = int(end_s) - offset + 1
 
             page_index = (offset // limit) if (limit and limit > 0) else 0
-            # Track actual paginated scans (queries with select=* or Range header)
             if range_header is not None or params.get("select") == "*":
                 self.table_page_requests[table] = self.table_page_requests.get(table, 0) + 1
+                custom = self.custom_page_responses.get((table, page_index))
+                if custom is not None:
+                    return httpx.Response(
+                        custom.status_code,
+                        content=custom.content,
+                        headers=dict(custom.headers),
+                        request=request,
+                    )
                 fault_status = self.fail_on_page.get((table, page_index))
                 if fault_status is not None:
                     return httpx.Response(
                         fault_status,
-                        json={"message": "Simulated upstream 503 failure"},
+                        json={"message": f"Simulated upstream HTTP {fault_status}"},
                         request=request,
                     )
 
@@ -622,179 +685,27 @@ class MockSupabaseServer:
 
             total = len(rows)
             if total == 0:
-                return httpx.Response(
-                    200,
-                    json=[],
-                    headers={"Content-Range": "*/0"},
-                    request=request,
-                )
+                headers = {} if self.omit_content_range_total else {"Content-Range": "*/0"}
+                return httpx.Response(200, json=[], headers=headers, request=request)
             if offset >= total:
+                headers = {} if self.omit_content_range_total else {"Content-Range": f"*/{total}"}
                 return httpx.Response(
                     416,
                     json={"message": "Requested range not satisfiable"},
-                    headers={"Content-Range": f"*/{total}"},
+                    headers=headers,
                     request=request,
                 )
             sliced = rows[offset : offset + limit] if limit is not None else rows[offset:]
             end_idx = offset + len(sliced) - 1
-            return httpx.Response(
-                200,
-                json=sliced,
-                headers={"Content-Range": f"{offset}-{end_idx}/{total}"},
-                request=request,
+            headers = (
+                {}
+                if self.omit_content_range_total
+                else {"Content-Range": f"{offset}-{end_idx}/{total}"}
             )
+            return httpx.Response(200, json=sliced, headers=headers, request=request)
 
         raise OutboundNetworkBlockedError(
             f"Blocked unmatched Supabase path: {request.method} {request.url}"
-        )
-
-
-@dataclass
-class _IssuedAuthCode:
-    code: str
-    client_id: str
-    redirect_uri: str
-    code_challenge: str
-    subject: str
-    scope: str
-    audience: str
-    used: bool = False
-
-
-@dataclass
-class MockKeycloakServer:
-    """In-memory mock Keycloak OIDC IdP (PKCE S256 Authorization Code + JWKS)."""
-
-    sig_private_key: rsa.RSAPrivateKey
-    enc_private_key: rsa.RSAPrivateKey
-    open: bool = True
-    confirmed_subject: str = "alice"
-    jwks_requests: list[httpx.Request] = field(default_factory=list)
-    auth_codes: dict[str, _IssuedAuthCode] = field(default_factory=dict)
-    _code_seq: int = 0
-
-    def reset_counters(self) -> None:
-        self.jwks_requests.clear()
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if not self.open:
-            raise OutboundNetworkBlockedError(
-                f"Blocked request to closed mock Keycloak server: {request.url}"
-            )
-        path = request.url.path
-
-        if path == "/realms/mi-health-link/protocol/openid-connect/certs":
-            self.jwks_requests.append(request)
-            return httpx.Response(
-                200,
-                json={
-                    "keys": [
-                        _rsa_jwk(
-                            self.enc_private_key,
-                            kid=MOCK_KEYCLOAK_KID_ENC,
-                            use="enc",
-                            alg="RSA-OAEP",
-                        ),
-                        _rsa_jwk(
-                            self.sig_private_key,
-                            kid=MOCK_KEYCLOAK_KID_SIG,
-                            use="sig",
-                            alg="RS256",
-                        ),
-                    ]
-                },
-                request=request,
-            )
-
-        if path == "/realms/mi-health-link/protocol/openid-connect/auth":
-            params = request.url.params
-            if (
-                params.get("response_type") != "code"
-                or params.get("client_id") != KEYCLOAK_CLIENT_ID
-                or params.get("redirect_uri") != KEYCLOAK_REDIRECT_URI
-                or params.get("code_challenge_method") != "S256"
-                or not params.get("code_challenge")
-            ):
-                return httpx.Response(
-                    400, json={"error": "invalid_request"}, request=request
-                )
-            self._code_seq += 1
-            code = f"kc-code-{self._code_seq}"
-            self.auth_codes[code] = _IssuedAuthCode(
-                code=code,
-                client_id=KEYCLOAK_CLIENT_ID,
-                redirect_uri=KEYCLOAK_REDIRECT_URI,
-                code_challenge=params["code_challenge"],
-                subject=self.confirmed_subject,
-                scope=params.get("scope") or "openid",
-                audience=params.get("resource") or MCP_PUBLIC_URL,
-            )
-            query = {"code": code}
-            if params.get("state"):
-                query["state"] = params["state"]
-            location = f"{KEYCLOAK_REDIRECT_URI}?{urlencode(query)}"
-            return httpx.Response(302, headers={"Location": location}, request=request)
-
-        if path == "/realms/mi-health-link/protocol/openid-connect/token":
-            form = parse_qs(request.content.decode("utf-8"))
-            grant_type = (form.get("grant_type") or [""])[0]
-            client_id = (form.get("client_id") or [""])[0]
-            redirect_uri = (form.get("redirect_uri") or [""])[0]
-            code = (form.get("code") or [""])[0]
-            verifier = (form.get("code_verifier") or [""])[0]
-
-            if grant_type != "authorization_code":
-                return httpx.Response(
-                    400, json={"error": "unsupported_grant_type"}, request=request
-                )
-            entry = self.auth_codes.get(code)
-            if (
-                entry is None
-                or entry.used
-                or entry.client_id != client_id
-                or entry.redirect_uri != redirect_uri
-            ):
-                return httpx.Response(
-                    400,
-                    json={
-                        "error": "invalid_grant",
-                        "error_description": "Authorization code is invalid or already used",
-                    },
-                    request=request,
-                )
-            if _pkce_s256(verifier) != entry.code_challenge:
-                return httpx.Response(
-                    400,
-                    json={
-                        "error": "invalid_grant",
-                        "error_description": "PKCE code_verifier verification failed",
-                    },
-                    request=request,
-                )
-
-            entry.used = True
-            token = _mint_jwt(
-                self.sig_private_key,
-                kid=MOCK_KEYCLOAK_KID_SIG,
-                issuer=MOCK_KEYCLOAK_ISSUER,
-                audience=[entry.audience, "account"],
-                subject=entry.subject,
-                scope=entry.scope,
-                azp=entry.client_id,
-            )
-            return httpx.Response(
-                200,
-                json={
-                    "access_token": token,
-                    "token_type": "Bearer",
-                    "expires_in": 600,
-                    "scope": entry.scope,
-                },
-                request=request,
-            )
-
-        raise OutboundNetworkBlockedError(
-            f"Blocked unmatched Keycloak path: {request.method} {request.url}"
         )
 
 
@@ -804,8 +715,10 @@ class MockKeycloakServer:
 
 
 @pytest.fixture(scope="module")
-def ephemeral_rsa_keys() -> tuple[rsa.RSAPrivateKey, rsa.RSAPrivateKey, rsa.RSAPrivateKey]:
-    return _generate_rsa_key(), _generate_rsa_key(), _generate_rsa_key()
+def ephemeral_rsa_keys() -> tuple[rsa.RSAPrivateKey, str, rsa.RSAPrivateKey]:
+    self_hosted_key, self_hosted_pem = _generate_rsa_key_pair()
+    legacy_key, _ = _generate_rsa_key_pair()
+    return self_hosted_key, self_hosted_pem, legacy_key
 
 
 @dataclass
@@ -813,10 +726,10 @@ class AcceptanceHarness:
     tmp_path: Path
     work_dir: Path
     pg_dsn: str
+    clock: FrozenClock
     mock_supabase: MockSupabaseServer
-    mock_keycloak: MockKeycloakServer
-    keycloak_sig_key: rsa.RSAPrivateKey
-    keycloak_enc_key: rsa.RSAPrivateKey
+    self_hosted_private_key: rsa.RSAPrivateKey
+    self_hosted_private_key_pem: str
     legacy_private_key: rsa.RSAPrivateKey
     monkeypatch: pytest.MonkeyPatch
 
@@ -825,28 +738,42 @@ class AcceptanceHarness:
             if any(key.startswith(prefix) for prefix in ENV_PREFIXES_TO_CLEAR):
                 self.monkeypatch.delenv(key, raising=False)
 
-    def configure_self_hosted_pg_keycloak_env(
+    def configure_self_hosted_pg_oauth_env(
         self,
         *,
+        include_signing_key: bool = True,
         allowed_subject: str | None = "alice",
         required_scopes: str = "openid",
-        include_issuer: bool = True,
-        include_jwks: bool = True,
         include_database_url: bool = True,
     ) -> None:
         self.clear_all_app_env()
         self.monkeypatch.setenv("STORAGE_BACKEND", "postgres")
         if include_database_url:
             self.monkeypatch.setenv("DATABASE_URL", self.pg_dsn)
-        self.monkeypatch.setenv("MCP_PUBLIC_URL", MCP_PUBLIC_URL)
-        if include_issuer:
-            self.monkeypatch.setenv("MCP_OAUTH_ISSUER_URL", MOCK_KEYCLOAK_ISSUER)
-        if include_jwks:
-            self.monkeypatch.setenv("MCP_OAUTH_JWKS_URL", MOCK_KEYCLOAK_JWKS_URL)
-        self.monkeypatch.setenv("MCP_OAUTH_AUDIENCE", MCP_PUBLIC_URL)
+        self.monkeypatch.setenv("MCP_PUBLIC_URL", SELF_HOSTED_PUBLIC_URL)
+        self.monkeypatch.setenv(
+            "MCP_SELF_HOSTED_OAUTH_ISSUER_URL", SELF_HOSTED_ISSUER_URL
+        )
         if allowed_subject is not None:
             self.monkeypatch.setenv("MCP_ALLOWED_SUBJECT", allowed_subject)
         self.monkeypatch.setenv("MCP_REQUIRED_SCOPES", required_scopes)
+        self.monkeypatch.setenv(
+            "MCP_SELF_HOSTED_OAUTH_CLIENTS_JSON",
+            json.dumps(
+                [
+                    {
+                        "client_id": SELF_HOSTED_CLIENT_ID,
+                        "redirect_uris": [SELF_HOSTED_REDIRECT_URI],
+                        "scopes": ["openid"],
+                    }
+                ]
+            ),
+        )
+        if include_signing_key:
+            self.monkeypatch.setenv(
+                "MCP_SELF_HOSTED_OAUTH_SIGNING_KEY",
+                self.self_hosted_private_key_pem,
+            )
 
     def configure_legacy_supabase_env(
         self,
@@ -857,7 +784,7 @@ class AcceptanceHarness:
     ) -> None:
         self.clear_all_app_env()
         self.monkeypatch.setenv("STORAGE_BACKEND", "supabase")
-        self.monkeypatch.setenv("MCP_PUBLIC_URL", MCP_PUBLIC_URL)
+        self.monkeypatch.setenv("MCP_PUBLIC_URL", SELF_HOSTED_PUBLIC_URL)
         if include_issuer:
             self.monkeypatch.setenv("SUPABASE_AUTH_ISSUER_URL", MOCK_LEGACY_ISSUER)
         self.monkeypatch.setenv("SUPABASE_AUTH_JWKS_URL", MOCK_LEGACY_JWKS_URL)
@@ -870,42 +797,45 @@ class AcceptanceHarness:
             "SUPABASE_SERVICE_ROLE_KEY", MOCK_LEGACY_SERVICE_ROLE_KEY
         )
 
-    def mint_keycloak_token(
+    def sign_self_hosted_token(
         self,
         *,
         subject: str = "alice",
-        issuer: str = MOCK_KEYCLOAK_ISSUER,
-        audience: str | list[str] = MCP_PUBLIC_URL,
+        issuer: str = SELF_HOSTED_ISSUER_URL,
+        audience: str = SELF_HOSTED_PUBLIC_URL,
         scope: str = "openid",
-        expires_delta: timedelta = timedelta(minutes=10),
+        ttl_seconds: int = 3600,
         private_key: rsa.RSAPrivateKey | None = None,
-        kid: str = MOCK_KEYCLOAK_KID_SIG,
+        kid: str = SELF_HOSTED_KID,
     ) -> str:
-        return _mint_jwt(
-            private_key or self.keycloak_sig_key,
+        return _sign_jwt(
+            private_key or self.self_hosted_private_key,
             kid=kid,
             issuer=issuer,
             audience=audience,
             subject=subject,
             scope=scope,
-            expires_delta=expires_delta,
+            now_ts=self.clock.timestamp(),
+            ttl_seconds=ttl_seconds,
         )
 
-    def mint_legacy_token(
+    def sign_legacy_token(
         self,
         *,
         subject: str = "alice",
         scope: str = "openid",
-        expires_delta: timedelta = timedelta(minutes=10),
+        ttl_seconds: int = 3600,
     ) -> str:
-        return _mint_jwt(
+        # Legacy JWTTokenVerifier validates against real system UTC clock.
+        return _sign_jwt(
             self.legacy_private_key,
             kid=MOCK_LEGACY_KID,
             issuer=MOCK_LEGACY_ISSUER,
             audience="authenticated",
             subject=subject,
             scope=scope,
-            expires_delta=expires_delta,
+            now_ts=datetime.now(timezone.utc).timestamp(),
+            ttl_seconds=ttl_seconds,
         )
 
 
@@ -914,7 +844,7 @@ def harness(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ephemeral_pg_cluster: dict[str, Any],
-    ephemeral_rsa_keys: tuple[rsa.RSAPrivateKey, rsa.RSAPrivateKey, rsa.RSAPrivateKey],
+    ephemeral_rsa_keys: tuple[rsa.RSAPrivateKey, str, rsa.RSAPrivateKey],
 ) -> AcceptanceHarness:
     pg_dsn = ephemeral_pg_cluster["dsn"]
     with connect_postgres(pg_dsn) as conn:
@@ -939,22 +869,22 @@ def harness(
         if any(key.startswith(prefix) for prefix in ENV_PREFIXES_TO_CLEAR):
             monkeypatch.delenv(key, raising=False)
 
-    keycloak_sig_key, keycloak_enc_key, legacy_private_key = ephemeral_rsa_keys
+    clock = FrozenClock(FIXED_CLOCK_START)
+    # Note: NEVER patch jwt.api_jwt.datetime! Only sync mcp SDK's internal time.time().
+    sdk_time_proxy = _SDKTimeProxy(clock)
+    monkeypatch.setattr(mcp_token_handler, "time", sdk_time_proxy)
+    monkeypatch.setattr(mcp_bearer_auth, "time", sdk_time_proxy)
+
+    self_hosted_key, self_hosted_pem, legacy_key = ephemeral_rsa_keys
     mock_supabase = MockSupabaseServer(
         tables=make_standard_snapshot(),
-        legacy_private_key=legacy_private_key,
-    )
-    mock_keycloak = MockKeycloakServer(
-        sig_private_key=keycloak_sig_key,
-        enc_private_key=keycloak_enc_key,
+        legacy_private_key=legacy_key,
     )
 
     def _route_mock_http(request: httpx.Request) -> httpx.Response:
         origin = f"{request.url.scheme}://{request.url.netloc.decode('ascii')}"
         if origin == MOCK_SUPABASE_ORIGIN:
             return mock_supabase.handle_request(request)
-        if origin == MOCK_KEYCLOAK_ORIGIN:
-            return mock_keycloak.handle_request(request)
         raise OutboundNetworkBlockedError(
             f"Blocked unmatched outbound HTTP request: {request.method} {request.url}"
         )
@@ -965,8 +895,6 @@ def harness(
     async def _blocked_async_handle(self: Any, request: httpx.Request) -> httpx.Response:
         return _route_mock_http(request)
 
-    # Comprehensive low-level network blocking: direct socket.connect/connect_ex,
-    # socket.create_connection, AND asyncio TCP/UDP create_connection/datagram/sock_connect.
     real_socket_connect = socket.socket.connect
     real_socket_connect_ex = socket.socket.connect_ex
 
@@ -1033,22 +961,22 @@ def harness(
         tmp_path=tmp_path,
         work_dir=work_dir,
         pg_dsn=pg_dsn,
+        clock=clock,
         mock_supabase=mock_supabase,
-        mock_keycloak=mock_keycloak,
-        keycloak_sig_key=keycloak_sig_key,
-        keycloak_enc_key=keycloak_enc_key,
-        legacy_private_key=legacy_private_key,
+        self_hosted_private_key=self_hosted_key,
+        self_hosted_private_key_pem=self_hosted_pem,
+        legacy_private_key=legacy_key,
         monkeypatch=monkeypatch,
     )
 
 
 # ---------------------------------------------------------------------------
-# In-process ASGI, Keycloak PKCE S256, and MCP JSON-RPC helpers
+# In-process ASGI, real self-hosted OAuth PKCE S256, and MCP JSON-RPC helpers
 # ---------------------------------------------------------------------------
 
 
 @asynccontextmanager
-async def _open_asgi_client(app: Any, *, base_url: str = MCP_ORIGIN):
+async def _open_asgi_client(app: Any, *, base_url: str = SELF_HOSTED_ORIGIN):
     inner = getattr(app, "app", app)
     router = getattr(inner, "router", None)
     if router is not None and hasattr(router, "lifespan_context"):
@@ -1066,62 +994,67 @@ async def _open_asgi_client(app: Any, *, base_url: str = MCP_ORIGIN):
             yield client
 
 
-async def _keycloak_request_auth_code(
+async def _request_auth_code(
+    client: httpx.AsyncClient,
     *,
     code_verifier: str,
     scope: str = "openid",
     state: str = "acceptance-state-1",
-    resource: str = MCP_PUBLIC_URL,
+    resource: str = SELF_HOSTED_PUBLIC_URL,
 ) -> str:
-    async with httpx.AsyncClient() as oidc_client:
-        response = await oidc_client.get(
-            MOCK_KEYCLOAK_AUTH_URL,
-            params={
-                "response_type": "code",
-                "client_id": KEYCLOAK_CLIENT_ID,
-                "redirect_uri": KEYCLOAK_REDIRECT_URI,
-                "code_challenge": _pkce_s256(code_verifier),
-                "code_challenge_method": "S256",
-                "scope": scope,
-                "state": state,
-                "resource": resource,
-            },
-            follow_redirects=False,
-        )
-    assert response.status_code == 302
+    response = await client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": SELF_HOSTED_CLIENT_ID,
+            "redirect_uri": SELF_HOSTED_REDIRECT_URI,
+            "code_challenge": _pkce_s256(code_verifier),
+            "code_challenge_method": "S256",
+            "scope": scope,
+            "state": state,
+            "resource": resource,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code in (302, 303), (
+        f"Expected redirect from /authorize, got {response.status_code}: {response.text}"
+    )
     location = response.headers["location"]
     parsed = urlsplit(location)
-    assert f"{parsed.scheme}://{parsed.netloc}{parsed.path}" == KEYCLOAK_REDIRECT_URI
+    assert f"{parsed.scheme}://{parsed.netloc}{parsed.path}" == SELF_HOSTED_REDIRECT_URI
     query = parse_qs(parsed.query)
     assert query.get("state") == [state]
-    assert "code" in query and query["code"][0]
+    assert "code" in query and query["code"][0], f"Missing code in redirect: {location}"
     return query["code"][0]
 
 
-async def _keycloak_exchange_code(
+async def _exchange_auth_code(
+    client: httpx.AsyncClient,
     *,
     code: str,
     code_verifier: str,
+    resource: str = SELF_HOSTED_PUBLIC_URL,
 ) -> httpx.Response:
-    async with httpx.AsyncClient() as oidc_client:
-        return await oidc_client.post(
-            MOCK_KEYCLOAK_TOKEN_URL,
-            data={
-                "grant_type": "authorization_code",
-                "client_id": KEYCLOAK_CLIENT_ID,
-                "redirect_uri": KEYCLOAK_REDIRECT_URI,
-                "code": code,
-                "code_verifier": code_verifier,
-            },
-        )
+    return await client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": SELF_HOSTED_CLIENT_ID,
+            "redirect_uri": SELF_HOSTED_REDIRECT_URI,
+            "code": code,
+            "code_verifier": code_verifier,
+            "resource": resource,
+        },
+    )
 
 
-async def _obtain_alice_keycloak_token(
+async def _obtain_alice_self_hosted_token(
+    client: httpx.AsyncClient,
     *,
-    code_verifier: str = "alice-keycloak-pkce-verifier-with-entropy-0123456789",
+    code_verifier: str = "alice-self-hosted-pkce-verifier-entropy-0123456789",
 ) -> str:
-    code = await _keycloak_request_auth_code(code_verifier=code_verifier)
-    resp = await _keycloak_exchange_code(code=code, code_verifier=code_verifier)
+    code = await _request_auth_code(client, code_verifier=code_verifier)
+    resp = await _exchange_auth_code(client, code=code, code_verifier=code_verifier)
     assert resp.status_code == 200, f"Token exchange failed: {resp.status_code} {resp.text}"
     token = resp.json().get("access_token")
     assert isinstance(token, str) and token
@@ -1247,8 +1180,7 @@ def _migrate_and_enter_self_hosted_mode(harness: AcceptanceHarness) -> None:
     )
     harness.mock_supabase.close()
     harness.mock_supabase.reset_counters()
-    harness.mock_keycloak.reset_counters()
-    harness.configure_self_hosted_pg_keycloak_env()
+    harness.configure_self_hosted_pg_oauth_env()
 
 
 def _assert_no_health_data_leaked(response: httpx.Response) -> None:
@@ -1286,7 +1218,7 @@ def _find_lingering_pids_for_path(marker_path: Path) -> list[tuple[int, str]]:
 
 
 # ===========================================================================
-# Migration & Diff Detection Tests (M01 - M10)
+# Migration, Rollback Integrity & Diff Detection Tests (M01 - M13)
 # ===========================================================================
 
 
@@ -1317,10 +1249,8 @@ def test_m01_paginated_full_import_matches_source_without_writes(
     assert harness.mock_supabase.table_page_requests.get("health_records", 0) >= 2
     assert harness.mock_supabase.table_page_requests.get("heart_rate_samples", 0) >= 1
 
-    # Reopen PostgreSQL independently and verify full table/key/field parity
     assert_postgres_matches_snapshot(harness.pg_dsn, snapshot)
 
-    # Project's own read-only verifier must also report ok=True with zero writes
     verification = verify_migration(
         source_url=MOCK_SUPABASE_ORIGIN,
         source_key=MOCK_LEGACY_SERVICE_ROLE_KEY,
@@ -1466,7 +1396,6 @@ def test_m05_missing_source_record_id_fails_atomically_preserving_existing_a(
     assert "source_record_id" in err_text
     assert MOCK_LEGACY_SERVICE_ROLE_KEY not in err_text
 
-    # Original A must remain unchanged and B must not have been committed
     assert_postgres_matches_snapshot(harness.pg_dsn, initial_snapshot)
 
 
@@ -1491,7 +1420,6 @@ def test_m06_source_read_503_on_second_page_fails_without_partial_publish(
     assert "/rest/v1/health_records" in str(exc_info.value.request.url)
     assert MOCK_LEGACY_SERVICE_ROLE_KEY not in str(exc_info.value)
 
-    # Atomic transaction rollback must ensure zero half-imported rows exist
     with connect_postgres(harness.pg_dsn) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS cnt FROM public.health_records")
@@ -1520,8 +1448,7 @@ def test_m07_invalid_postgres_target_path_reports_open_failure(
             init_schema=False,
         )
 
-    err_text = str(exc_info.value)
-    assert MOCK_LEGACY_SERVICE_ROLE_KEY not in err_text
+    assert MOCK_LEGACY_SERVICE_ROLE_KEY not in str(exc_info.value)
     assert set(harness.work_dir.iterdir()) == before_workdir
     assert harness.mock_supabase.write_requests == []
 
@@ -1549,7 +1476,6 @@ def test_m08_diff_check_detects_value_tampering_without_leaking_health_values(
             )
         conn.commit()
 
-    # 1. Independent snapshot comparator detects exact mismatch without leaking 36.5/36.6
     with pytest.raises(SnapshotMismatchError) as exc_info:
         assert_postgres_matches_snapshot(harness.pg_dsn, snapshot)
 
@@ -1560,7 +1486,6 @@ def test_m08_diff_check_detects_value_tampering_without_leaking_health_values(
     assert "36.5" not in message
     assert "36.6" not in message
 
-    # 2. Project's verify_migration also detects it without printing health values
     report = verify_migration(
         source_url=MOCK_SUPABASE_ORIGIN,
         source_key=MOCK_LEGACY_SERVICE_ROLE_KEY,
@@ -1666,18 +1591,114 @@ def test_m10_diff_check_detects_extra_record_c(harness: AcceptanceHarness) -> No
     assert report["tables"]["health_records"]["target_count"] == 3
 
 
+def test_m11_unexpected_416_without_total_rejects_and_rolls_back(
+    harness: AcceptanceHarness,
+) -> None:
+    """M11: Page 1 without Content-Range total followed by 416 without total must fail and roll back."""
+    harness.mock_supabase.tables = make_standard_snapshot()
+    harness.mock_supabase.omit_content_range_total = True
+    harness.mock_supabase.custom_page_responses = {
+        ("health_records", 1): httpx.Response(
+            416,
+            json={"message": "Unexpected 416 without total"},
+            headers={"Content-Range": "*/*"},
+        )
+    }
+
+    with pytest.raises((RuntimeError, ValueError, httpx.HTTPStatusError)):
+        migrate_supabase_to_postgres(
+            source_url=MOCK_SUPABASE_ORIGIN,
+            source_key=MOCK_LEGACY_SERVICE_ROLE_KEY,
+            target_dsn=harness.pg_dsn,
+            tables=ACCEPTED_TABLES,
+            page_size=1,
+            init_schema=False,
+        )
+
+    with connect_postgres(harness.pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM public.health_records")
+            assert cur.fetchone()["cnt"] == 0
+
+
+def test_m12_non_list_page_payload_rejects_and_rolls_back(
+    harness: AcceptanceHarness,
+) -> None:
+    """M12: Page 1 without Content-Range total followed by 200 non-list JSON must fail and roll back."""
+    harness.mock_supabase.tables = make_standard_snapshot()
+    harness.mock_supabase.omit_content_range_total = True
+    harness.mock_supabase.custom_page_responses = {
+        ("health_records", 1): httpx.Response(
+            200,
+            json={"error": "corrupted_non_list_payload"},
+        )
+    }
+
+    with pytest.raises((RuntimeError, ValueError, TypeError)):
+        migrate_supabase_to_postgres(
+            source_url=MOCK_SUPABASE_ORIGIN,
+            source_key=MOCK_LEGACY_SERVICE_ROLE_KEY,
+            target_dsn=harness.pg_dsn,
+            tables=ACCEPTED_TABLES,
+            page_size=1,
+            init_schema=False,
+        )
+
+    with connect_postgres(harness.pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM public.health_records")
+            assert cur.fetchone()["cnt"] == 0
+
+
+def test_m13_later_table_failure_does_not_advance_earlier_table_sequence(
+    harness: AcceptanceHarness,
+) -> None:
+    """M13: Failure on heart_rate_samples after health_records staged must roll back rows AND keep health_records_id_seq un-advanced."""
+    harness.mock_supabase.tables = make_standard_snapshot()
+    harness.mock_supabase.fail_on_page = {("heart_rate_samples", 0): 503}
+
+    with connect_postgres(harness.pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT last_value, is_called FROM public.health_records_id_seq"
+            )
+            seq_before = dict(cur.fetchone())
+
+    with pytest.raises(httpx.HTTPStatusError):
+        migrate_supabase_to_postgres(
+            source_url=MOCK_SUPABASE_ORIGIN,
+            source_key=MOCK_LEGACY_SERVICE_ROLE_KEY,
+            target_dsn=harness.pg_dsn,
+            tables=ACCEPTED_TABLES,
+            page_size=1,
+            init_schema=False,
+        )
+
+    with connect_postgres(harness.pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt FROM public.health_records")
+            assert cur.fetchone()["cnt"] == 0
+            cur.execute(
+                "SELECT last_value, is_called FROM public.health_records_id_seq"
+            )
+            seq_after = dict(cur.fetchone())
+
+    assert seq_after == seq_before, (
+        f"Earlier table sequence was advanced despite rollback: before={seq_before} after={seq_after}"
+    )
+
+
 # ===========================================================================
-# Supabase-Free PostgreSQL App + Keycloak OAuth / Local stdio (L01 - L05)
+# Supabase-Free PostgreSQL App + Real Self-Hosted OAuth / stdio (L01 - L05)
 # ===========================================================================
 
 
 def test_l01_self_hosted_cold_start_health_and_network_guard_without_supabase(
     harness: AcceptanceHarness,
 ) -> None:
-    """L01: Cold-start PG+Keycloak app returns /health ok with zero Supabase requests and blocks raw/async outbound."""
+    """L01: Cold-start PG + real self-hosted OAuth app returns /health ok with 0 Supabase requests and blocks raw/async outbound."""
     _migrate_and_enter_self_hosted_mode(harness)
 
-    # Confirm direct socket, socket.create_connection, async TCP, and unmocked HTTPX are all blocked.
     with pytest.raises(OutboundNetworkBlockedError):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -1696,8 +1717,12 @@ def test_l01_self_hosted_cold_start_health_and_network_guard_without_supabase(
             async with httpx.AsyncClient() as c:
                 await c.get("https://unmocked.example.invalid/ping")
 
-        settings = load_mcp_settings()
-        app = create_mcp_app(settings)
+        settings = load_self_hosted_oauth_settings()
+        app = create_self_hosted_oauth_mcp_app(
+            settings,
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         async with _open_asgi_client(app) as client:
             health = await client.get("/health")
             assert health.status_code == 200
@@ -1705,10 +1730,7 @@ def test_l01_self_hosted_cold_start_health_and_network_guard_without_supabase(
 
             meta = await client.get("/.well-known/oauth-protected-resource/mcp")
             assert meta.status_code == 200
-            assert meta.json()["authorization_servers"] == [MOCK_KEYCLOAK_ISSUER]
-
-            consent = await client.get("/oauth/consent", params={"authorization_id": "x"})
-            assert consent.status_code == 404
+            assert meta.json()["authorization_servers"] == [SELF_HOSTED_ISSUER_URL]
 
     asyncio.run(run())
     assert harness.mock_supabase.rest_read_requests == []
@@ -1718,7 +1740,7 @@ def test_l01_self_hosted_cold_start_health_and_network_guard_without_supabase(
 def test_l02_self_hosted_oauth_pkce_flow_and_get_health_data_matches_legacy(
     harness: AcceptanceHarness,
 ) -> None:
-    """L02: alice completes Keycloak PKCE S256 flow and queries [00:00Z, 01:00Z] matching legacy Supabase."""
+    """L02: alice completes REAL in-process OAuth PKCE S256 flow under unified fixed clock and matches legacy query."""
     legacy_reader = NormalizedHealthReader(
         MOCK_SUPABASE_ORIGIN,
         MOCK_LEGACY_SERVICE_ROLE_KEY,
@@ -1733,10 +1755,14 @@ def test_l02_self_hosted_oauth_pkce_flow_and_get_health_data_matches_legacy(
     _migrate_and_enter_self_hosted_mode(harness)
 
     async def run() -> dict[str, Any]:
-        settings = load_mcp_settings()
-        app = create_mcp_app(settings)
+        settings = load_self_hosted_oauth_settings()
+        app = create_self_hosted_oauth_mcp_app(
+            settings,
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         async with _open_asgi_client(app) as client:
-            access_token = await _obtain_alice_keycloak_token()
+            access_token = await _obtain_alice_self_hosted_token(client)
             session_headers = await _mcp_initialize(client, token=access_token)
             resp = await _mcp_call_get_health_data(
                 client,
@@ -1764,14 +1790,23 @@ def test_l03_restart_reauthorize_and_stdio_query_heart_rate_without_supabase(
     _migrate_and_enter_self_hosted_mode(harness)
 
     async def run_http() -> dict[str, Any]:
-        app1 = create_mcp_app(load_mcp_settings())
+        app1 = create_self_hosted_oauth_mcp_app(
+            load_self_hosted_oauth_settings(),
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         async with _open_asgi_client(app1) as client1:
             assert (await client1.get("/health")).status_code == 200
         del app1
 
-        app2 = create_mcp_app(load_mcp_settings())
+        app2 = create_self_hosted_oauth_mcp_app(
+            load_self_hosted_oauth_settings(),
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         async with _open_asgi_client(app2) as client2:
-            access_token = await _obtain_alice_keycloak_token(
+            access_token = await _obtain_alice_self_hosted_token(
+                client2,
                 code_verifier="alice-reauth-pkce-verifier-after-restart-9876543210",
             )
             session_headers = await _mcp_initialize(client2, token=access_token)
@@ -1793,7 +1828,7 @@ def test_l03_restart_reauthorize_and_stdio_query_heart_rate_without_supabase(
         "2026-01-01T00:30:00Z"
     )
 
-    # Also verify local stdio mode operates cleanly with ZERO SUPABASE_* and ZERO MCP_OAUTH_* vars
+    # Also verify local stdio mode operates with ZERO SUPABASE_* and ZERO OAuth vars
     harness.clear_all_app_env()
     harness.monkeypatch.setenv("STORAGE_BACKEND", "postgres")
     harness.monkeypatch.setenv("DATABASE_URL", harness.pg_dsn)
@@ -1828,9 +1863,13 @@ def test_l04_self_hosted_authorized_query_next_day_returns_empty_records(
     _migrate_and_enter_self_hosted_mode(harness)
 
     async def run() -> dict[str, Any]:
-        app = create_mcp_app(load_mcp_settings())
+        app = create_self_hosted_oauth_mcp_app(
+            load_self_hosted_oauth_settings(),
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         async with _open_asgi_client(app) as client:
-            access_token = await _obtain_alice_keycloak_token()
+            access_token = await _obtain_alice_self_hosted_token(client)
             session_headers = await _mcp_initialize(client, token=access_token)
             resp = await _mcp_call_get_health_data(
                 client,
@@ -1848,32 +1887,27 @@ def test_l04_self_hosted_authorized_query_next_day_returns_empty_records(
     assert result["records"] == []
 
 
-def test_l05_self_hosted_missing_oauth_or_pg_config_fails_closed_no_anonymous_read(
+def test_l05_self_hosted_missing_signing_key_or_pg_config_fails_closed(
     harness: AcceptanceHarness,
 ) -> None:
-    """L05: Missing required OAuth JWKS/subject or postgres DATABASE_URL fails closed without anonymous fallback."""
+    """L05: Missing signing key (with no alternative key source) or missing DATABASE_URL fails closed."""
     _migrate_and_enter_self_hosted_mode(harness)
 
-    # Missing JWKS URL (no alternative key source) must fail closed
-    harness.configure_self_hosted_pg_keycloak_env(include_jwks=False)
-    with pytest.raises(ValueError, match="MCP_OAUTH_JWKS_URL"):
-        load_mcp_settings()
+    # 1. Missing signing key (neither MCP_SELF_HOSTED_OAUTH_SIGNING_KEY nor *_FILE)
+    harness.configure_self_hosted_pg_oauth_env(include_signing_key=False)
+    with pytest.raises(SelfHostedOAuthConfigError) as exc_info:
+        load_self_hosted_oauth_settings()
+    msg = str(exc_info.value).lower()
+    assert any(word in msg for word in ("signing", "key", "oauth"))
 
-    # Missing allowed subject must fail closed
-    harness.configure_self_hosted_pg_keycloak_env(allowed_subject=None)
-    with pytest.raises(ValueError, match="MCP_ALLOWED_SUBJECT"):
-        load_mcp_settings()
-
-    # STORAGE_BACKEND=postgres without DATABASE_URL must fail closed (never fall back to Supabase)
-    harness.configure_self_hosted_pg_keycloak_env(include_database_url=False)
-    from mi_health_link.storage import resolve_storage_backend
-
+    # 2. STORAGE_BACKEND=postgres without DATABASE_URL must fail closed (never fall back to Supabase)
+    harness.configure_self_hosted_pg_oauth_env(include_database_url=False)
     with pytest.raises(ValueError, match="DATABASE_URL"):
         resolve_storage_backend(mhl_config.load_settings())
 
 
 # ===========================================================================
-# Authorization Rejection & PKCE Security Tests (A01 - A11)
+# Authorization Rejection & Real PKCE Security Tests (A01 - A11)
 # ===========================================================================
 
 
@@ -1888,10 +1922,15 @@ def _run_protected_rejection_case(
     spy_reader = _SpyPostgresHealthReader(PostgresHealthReader(dsn=harness.pg_dsn))
 
     async def run() -> httpx.Response:
-        settings = load_mcp_settings()
-        app = create_mcp_app(settings, health_reader=spy_reader)
+        settings = load_self_hosted_oauth_settings()
+        app = create_self_hosted_oauth_mcp_app(
+            settings,
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+            health_reader=spy_reader,
+        )
         async with _open_asgi_client(app) as client:
-            good_token = await _obtain_alice_keycloak_token()
+            good_token = await _obtain_alice_self_hosted_token(client)
             session_headers = await _mcp_initialize(client, token=good_token)
             auth_header = authorization_builder(good_token)
             return await _mcp_call_get_health_data(
@@ -1942,20 +1981,31 @@ def test_a02_invalid_bearer_string_returns_401(harness: AcceptanceHarness) -> No
     )
 
 
-def test_a03_expired_access_token_returns_401_using_real_clock(
+def test_a03_expired_self_hosted_token_returns_401_under_unified_clock(
     harness: AcceptanceHarness,
 ) -> None:
-    """A03: Expired access token returns HTTP 401 verified against real system UTC clock (no PyJWT mock)."""
-    expired_token = harness.mint_keycloak_token(expires_delta=timedelta(seconds=-60))
+    """A03: Advancing unified injected clock expires real issued token -> HTTP 401 and direct verify_token returns None (without patching PyJWT)."""
+    issued_holder: list[str] = []
+
+    def _expire_good_token(good_token: str) -> str:
+        issued_holder.append(good_token)
+        harness.clock.advance(seconds=3601)
+        return f"Bearer {good_token}"
+
     _run_protected_rejection_case(
         harness,
-        authorization_builder=lambda _good: f"Bearer {expired_token}",
+        authorization_builder=_expire_good_token,
         expected_statuses=(401,),
     )
 
+    # Independently verify SelfHostedOAuthProvider.verify_token honors unified clock directly
+    settings = load_self_hosted_oauth_settings()
+    provider = SelfHostedOAuthProvider(settings, clock=harness.clock.timestamp)
+    assert asyncio.run(provider.verify_token(issued_holder[0])) is None
 
-def test_a04_tampered_access_token_returns_401(harness: AcceptanceHarness) -> None:
-    """A04: Tampered access token returns HTTP 401."""
+
+def test_a04_tampered_self_hosted_token_returns_401(harness: AcceptanceHarness) -> None:
+    """A04: Tampered self-hosted access token returns HTTP 401."""
 
     def _tamper(good_token: str) -> str:
         parts = good_token.split(".")
@@ -1973,8 +2023,8 @@ def test_a04_tampered_access_token_returns_401(harness: AcceptanceHarness) -> No
 
 def test_a05_wrong_issuer_token_returns_401(harness: AcceptanceHarness) -> None:
     """A05: Token issued by another issuer returns HTTP 401."""
-    other_issuer_token = harness.mint_keycloak_token(
-        issuer="https://rogue-issuer.example.test/realms/other",
+    other_issuer_token = harness.sign_self_hosted_token(
+        issuer="https://rogue-issuer.example.test",
     )
     _run_protected_rejection_case(
         harness,
@@ -1987,7 +2037,7 @@ def test_a06_wrong_audience_resource_token_returns_401(
     harness: AcceptanceHarness,
 ) -> None:
     """A06: Token targeting a different resource/audience returns HTTP 401."""
-    other_resource_token = harness.mint_keycloak_token(
+    other_resource_token = harness.sign_self_hosted_token(
         audience="https://other-resource.example.test/mcp",
     )
     _run_protected_rejection_case(
@@ -1999,7 +2049,7 @@ def test_a06_wrong_audience_resource_token_returns_401(
 
 def test_a07_disallowed_subject_bob_rejected(harness: AcceptanceHarness) -> None:
     """A07: Token with subject=bob is rejected with HTTP 401 or 403."""
-    bob_token = harness.mint_keycloak_token(subject="bob")
+    bob_token = harness.sign_self_hosted_token(subject="bob")
     _run_protected_rejection_case(
         harness,
         authorization_builder=lambda _good: f"Bearer {bob_token}",
@@ -2009,7 +2059,7 @@ def test_a07_disallowed_subject_bob_rejected(harness: AcceptanceHarness) -> None
 
 def test_a08_missing_openid_scope_rejected(harness: AcceptanceHarness) -> None:
     """A08: Valid subject missing required openid scope is rejected with HTTP 403 or 401."""
-    no_openid_token = harness.mint_keycloak_token(subject="alice", scope="profile")
+    no_openid_token = harness.sign_self_hosted_token(subject="alice", scope="profile")
     _run_protected_rejection_case(
         harness,
         authorization_builder=lambda _good: f"Bearer {no_openid_token}",
@@ -2020,8 +2070,8 @@ def test_a08_missing_openid_scope_rejected(harness: AcceptanceHarness) -> None:
 def test_a09_legacy_valid_token_rejected_in_self_hosted_mode_without_legacy_jwks_lookup(
     harness: AcceptanceHarness,
 ) -> None:
-    """A09: Valid legacy Supabase token is rejected with 401 in self-hosted Keycloak mode with 0 legacy JWKS calls."""
-    legacy_token = harness.mint_legacy_token(subject="alice", scope="openid")
+    """A09: Valid legacy Supabase token is rejected with 401 in self-hosted mode with 0 legacy JWKS calls."""
+    legacy_token = harness.sign_legacy_token(subject="alice", scope="openid")
     _run_protected_rejection_case(
         harness,
         authorization_builder=lambda _good: f"Bearer {legacy_token}",
@@ -2030,20 +2080,28 @@ def test_a09_legacy_valid_token_rejected_in_self_hosted_mode_without_legacy_jwks
     assert harness.mock_supabase.jwks_requests == []
 
 
-def test_a10_wrong_pkce_verifier_returns_400_invalid_grant(
+def test_a10_wrong_pkce_verifier_returns_400_invalid_grant_on_real_issuer(
     harness: AcceptanceHarness,
 ) -> None:
-    """A10: Exchanging an authorization code with the wrong PKCE verifier returns 400 invalid_grant."""
+    """A10: Exchanging an authorization code with the wrong PKCE verifier on the REAL /token returns 400 invalid_grant."""
     _migrate_and_enter_self_hosted_mode(harness)
 
     async def run() -> httpx.Response:
-        code = await _keycloak_request_auth_code(
-            code_verifier="good-pkce-verifier-value-for-a10-test-0123456789",
+        app = create_self_hosted_oauth_mcp_app(
+            load_self_hosted_oauth_settings(),
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
         )
-        return await _keycloak_exchange_code(
-            code=code,
-            code_verifier="wrong-pkce-verifier-value-for-a10-test-9876543210",
-        )
+        async with _open_asgi_client(app) as client:
+            code = await _request_auth_code(
+                client,
+                code_verifier="good-pkce-verifier-value-for-a10-test-0123456789",
+            )
+            return await _exchange_auth_code(
+                client,
+                code=code,
+                code_verifier="wrong-pkce-verifier-value-for-a10-test-9876543210",
+            )
 
     resp = asyncio.run(run())
     assert resp.status_code == 400
@@ -2052,18 +2110,24 @@ def test_a10_wrong_pkce_verifier_returns_400_invalid_grant(
     assert "access_token" not in payload
 
 
-def test_a11_reused_authorization_code_returns_400_invalid_grant(
+def test_a11_reused_authorization_code_returns_400_invalid_grant_on_real_issuer(
     harness: AcceptanceHarness,
 ) -> None:
-    """A11: Replaying an already-redeemed authorization code returns 400 invalid_grant."""
+    """A11: Replaying an already-redeemed authorization code on the REAL /token returns 400 invalid_grant."""
     _migrate_and_enter_self_hosted_mode(harness)
 
     async def run() -> tuple[httpx.Response, httpx.Response]:
+        app = create_self_hosted_oauth_mcp_app(
+            load_self_hosted_oauth_settings(),
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         verifier = "single-use-pkce-verifier-for-a11-test-0123456789"
-        code = await _keycloak_request_auth_code(code_verifier=verifier)
-        first = await _keycloak_exchange_code(code=code, code_verifier=verifier)
-        second = await _keycloak_exchange_code(code=code, code_verifier=verifier)
-        return first, second
+        async with _open_asgi_client(app) as client:
+            code = await _request_auth_code(client, code_verifier=verifier)
+            first = await _exchange_auth_code(client, code=code, code_verifier=verifier)
+            second = await _exchange_auth_code(client, code=code, code_verifier=verifier)
+            return first, second
 
     first_resp, second_resp = asyncio.run(run())
     assert first_resp.status_code == 200
@@ -2083,15 +2147,19 @@ def test_a11_reused_authorization_code_returns_400_invalid_grant(
 def test_r01_rollback_to_legacy_supabase_mode_reads_mock_source_and_keeps_postgres_intact(
     harness: AcceptanceHarness,
 ) -> None:
-    """R01: After PG+Keycloak query succeeds, rolling back to legacy Supabase reads mock source (A only) while PG keeps A, B, H."""
+    """R01: After self-hosted PG query succeeds, rolling back to legacy Supabase reads mock source (A only) while PG keeps A, B, H."""
     full_snapshot = make_standard_snapshot()
     harness.mock_supabase.tables = full_snapshot
     _migrate_and_enter_self_hosted_mode(harness)
 
     async def run_self_hosted() -> dict[str, Any]:
-        app = create_mcp_app(load_mcp_settings())
+        app = create_self_hosted_oauth_mcp_app(
+            load_self_hosted_oauth_settings(),
+            clock=harness.clock.timestamp,
+            identity_resolver=lambda _params: "alice",
+        )
         async with _open_asgi_client(app) as client:
-            token = await _obtain_alice_keycloak_token()
+            token = await _obtain_alice_self_hosted_token(client)
             session_headers = await _mcp_initialize(client, token=token)
             resp = await _mcp_call_get_health_data(
                 client,
@@ -2104,8 +2172,7 @@ def test_r01_rollback_to_legacy_supabase_mode_reads_mock_source_and_keeps_postgr
     pg_result = asyncio.run(run_self_hosted())
     assert pg_result["count"] == 2
 
-    # Roll back to legacy Supabase env; close mock Keycloak to prove zero self-hosted OAuth dependency
-    harness.mock_keycloak.open = False
+    # Roll back to legacy Supabase env with mock source serving ONLY A
     harness.mock_supabase.open_legacy(
         tables={
             "health_records": [make_record_a()],
@@ -2114,7 +2181,7 @@ def test_r01_rollback_to_legacy_supabase_mode_reads_mock_source_and_keeps_postgr
     )
     harness.mock_supabase.reset_counters()
     harness.configure_legacy_supabase_env(allowed_subject="alice")
-    legacy_token = harness.mint_legacy_token(subject="alice", scope="openid")
+    legacy_token = harness.sign_legacy_token(subject="alice", scope="openid")
 
     async def run_legacy() -> dict[str, Any]:
         legacy_app = create_mcp_app(load_mcp_settings())
@@ -2134,7 +2201,6 @@ def test_r01_rollback_to_legacy_supabase_mode_reads_mock_source_and_keeps_postgr
     assert legacy_result["count"] == 1
     assert [r["source_record_id"] for r in legacy_result["records"]] == ["a"]
 
-    # Self-hosted PostgreSQL must remain untouched with A, B, and H
     assert_postgres_matches_snapshot(harness.pg_dsn, full_snapshot)
 
 
@@ -2179,7 +2245,7 @@ def test_r03_legacy_invalid_token_returns_401_without_rest_reads(
 
 
 def test_i01_standalone_suite_runs_twice_cleanly_and_propagates_failure() -> None:
-    """I01: Outer runner executes all 29 business tests twice cleanly, checks temp dirs & child processes after every run, and fails non-zero on assertion failure."""
+    """I01: Outer runner executes all 32 business tests twice cleanly, checks temp dirs & child processes after every run, and fails non-zero on assertion failure."""
     assert os.getenv("_MI_HEALTH_LINK_I01_INNER") != "1", (
         "Prevent recursive I01 execution"
     )
@@ -2188,7 +2254,6 @@ def test_i01_standalone_suite_runs_twice_cleanly_and_propagates_failure() -> Non
     suite_file = Path(__file__).resolve()
     env_before = dict(os.environ)
 
-    # Use a short isolated temp root so nested PostgreSQL AF_UNIX socket paths stay well under 107 bytes.
     with tempfile.TemporaryDirectory(prefix="mhl_i01_") as iso_root_str:
         iso_root = Path(iso_root_str)
         clean_home = iso_root / "h"
@@ -2208,12 +2273,9 @@ def test_i01_standalone_suite_runs_twice_cleanly_and_propagates_failure() -> Non
         }
 
         def _assert_run_clean(run_basetemp: Path, label: str) -> None:
-            # 1. Confirm no lingering postgres or python child processes reference this run's paths
             lingering = _find_lingering_pids_for_path(run_basetemp)
             assert lingering == [], f"{label}: lingering background processes: {lingering}"
 
-            # 2. Confirm ephemeral PG cluster teardown left zero pgdata/pgsock/postmaster.pid or DB files
-            # inside the actual temporary directory AND clean_home
             for root in (run_basetemp, clean_tmp, clean_home):
                 if not root.exists():
                     continue
@@ -2233,7 +2295,6 @@ def test_i01_standalone_suite_runs_twice_cleanly_and_propagates_failure() -> Non
                     f"{label}: leftover db file in {root}"
                 )
 
-            # 3. Clean up pytest's own basetemp directory after inspecting it
             if run_basetemp.exists():
                 shutil.rmtree(run_basetemp)
 
@@ -2266,27 +2327,24 @@ def test_i01_standalone_suite_runs_twice_cleanly_and_propagates_failure() -> Non
                 check=False,
             )
 
-        # Pass 1
         basetemp_1 = clean_tmp / "r1"
         run1 = _run_subprocess(basetemp_1, k_expr="not test_i01_")
         assert run1.returncode == 0, (
             f"Standalone acceptance run 1 failed (exit={run1.returncode}):\n{run1.stdout}\n{run1.stderr}"
         )
         m1 = re.search(r"(\d+)\s+passed", run1.stdout)
-        assert m1 is not None and int(m1.group(1)) == 29, f"Unexpected run 1 summary: {run1.stdout}"
+        assert m1 is not None and int(m1.group(1)) == 32, f"Unexpected run 1 summary: {run1.stdout}"
         _assert_run_clean(basetemp_1, "run1")
 
-        # Pass 2
         basetemp_2 = clean_tmp / "r2"
         run2 = _run_subprocess(basetemp_2, k_expr="not test_i01_")
         assert run2.returncode == 0, (
             f"Standalone acceptance run 2 failed (exit={run2.returncode}):\n{run2.stdout}\n{run2.stderr}"
         )
         m2 = re.search(r"(\d+)\s+passed", run2.stdout)
-        assert m2 is not None and int(m2.group(1)) == 29, f"Unexpected run 2 summary: {run2.stdout}"
+        assert m2 is not None and int(m2.group(1)) == 32, f"Unexpected run 2 summary: {run2.stdout}"
         _assert_run_clean(basetemp_2, "run2")
 
-        # Forced assertion failure must return non-zero AND still clean up PG/temp/processes
         basetemp_fail = clean_tmp / "rf"
         fail_run = _run_subprocess(
             basetemp_fail,
@@ -2298,7 +2356,6 @@ def test_i01_standalone_suite_runs_twice_cleanly_and_propagates_failure() -> Non
         )
         _assert_run_clean(basetemp_fail, "forced-fail-run")
 
-        # Final verification across the entire isolated temp & home tree and environment
         assert list(clean_tmp.iterdir()) == []
         assert list(clean_home.iterdir()) == []
         assert _find_lingering_pids_for_path(iso_root) == []
