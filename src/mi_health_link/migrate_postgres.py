@@ -159,6 +159,25 @@ def _content_range_total(response: httpx.Response, fallback: int) -> int:
     return fallback if parsed is None else parsed
 
 
+_FALLBACK_NATURAL_KEYS: dict[str, tuple[str, ...]] = {
+    "heart_rate_samples": ("source", "measured_at"),
+    "spo2_samples": ("source", "measured_at"),
+}
+
+
+def _is_missing_column_error(response: httpx.Response, column: str) -> bool:
+    if response.status_code != 400:
+        return False
+    body = response.text or ""
+    body_lower = body.lower()
+    return (
+        "42703" in body
+        or "PGRST204" in body
+        or f"{column.lower()} does not exist" in body_lower
+        or f".{column.lower()} does not exist" in body_lower
+    )
+
+
 class ReadOnlySupabaseSource:
     """Strictly read-only PostgREST reader (HTTP GET only; never writes or deletes)."""
 
@@ -172,6 +191,7 @@ class ReadOnlySupabaseSource:
         self.url = url.rstrip("/")
         self.service_role_key = service_role_key
         self.transport = transport
+        self._resolved_keys: dict[str, tuple[str, ...]] = {}
 
     def _headers(self, *, count_exact: bool = False, range_header: str | None = None) -> dict[str, str]:
         headers = {
@@ -205,25 +225,44 @@ class ReadOnlySupabaseSource:
         )
         return response
 
-    @staticmethod
-    def _pk_order(table: str, *, desc: bool = False) -> str:
+    def key_columns(self, table: str) -> tuple[str, ...]:
+        return self._resolved_keys.get(table, TABLE_PRIMARY_KEYS[table])
+
+    def _fallback_keys(self, table: str) -> tuple[str, ...] | None:
+        fallback = _FALLBACK_NATURAL_KEYS.get(table)
+        if not fallback or self.key_columns(table) == fallback:
+            return None
+        return fallback
+
+    def _pk_order(self, table: str, *, desc: bool = False) -> str:
         direction = "desc" if desc else "asc"
-        return ",".join(f"{col}.{direction}" for col in TABLE_PRIMARY_KEYS[table])
+        return ",".join(f"{col}.{direction}" for col in self.key_columns(table))
 
     def count_rows(self, table: str) -> int:
         with httpx.Client(timeout=30.0, transport=self.transport) as client:
+            first_col = self.key_columns(table)[0]
             response = self._get(
                 client,
                 table,
-                params={"select": TABLE_PRIMARY_KEYS[table][0], "limit": "1"},
+                params={"select": first_col, "limit": "1"},
                 count_exact=True,
             )
+            if _is_missing_column_error(response, first_col):
+                fallback = self._fallback_keys(table)
+                if fallback is not None:
+                    self._resolved_keys[table] = fallback
+                    response = self._get(
+                        client,
+                        table,
+                        params={"select": fallback[0], "limit": "1"},
+                        count_exact=True,
+                    )
             if response.status_code == 416:
                 return 0
             response.raise_for_status()
             rows = _load_json(response.content)
-            fallback = len(rows) if isinstance(rows, list) else 0
-            return _content_range_total(response, fallback)
+            fallback_count = len(rows) if isinstance(rows, list) else 0
+            return _content_range_total(response, fallback_count)
 
     def iter_pages(
         self,
@@ -251,6 +290,12 @@ class ReadOnlySupabaseSource:
                     count_exact=True,
                     range_header=f"{offset}-{end}",
                 )
+                if offset == 0 and _is_missing_column_error(response, self.key_columns(table)[0]):
+                    fallback = self._fallback_keys(table)
+                    if fallback is not None:
+                        self._resolved_keys[table] = fallback
+                        order_expr = self._pk_order(table, desc=False)
+                        continue
                 if response.status_code == 416:
                     resp_total = _parse_content_range_total(response)
                     if resp_total != offset or known_total not in (None, offset):
@@ -267,6 +312,16 @@ class ReadOnlySupabaseSource:
                 rows = _load_json(response.content)
                 if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
                     raise ValueError(f"Invalid page for {table} at offset {offset}")
+                if (
+                    offset == 0
+                    and rows
+                    and self.key_columns(table)[0] not in rows[0]
+                    and (fallback := self._fallback_keys(table)) is not None
+                ):
+                    self._resolved_keys[table] = fallback
+                    order_expr = self._pk_order(table, desc=False)
+                    known_total = None
+                    continue
                 if known_total is not None and offset + len(rows) > known_total:
                     raise RuntimeError(f"Excess rows while reading {table}")
                 if not rows:
@@ -288,22 +343,41 @@ class ReadOnlySupabaseSource:
         limit: int = 20,
         desc: bool = False,
     ) -> list[dict[str, Any]]:
-        order_expr = self._pk_order(table, desc=desc)
         with httpx.Client(timeout=30.0, transport=self.transport) as client:
-            response = self._get(
-                client,
-                table,
-                params={
-                    "select": "*",
-                    "order": order_expr,
-                    "limit": str(int(limit)),
-                },
-            )
-            if response.status_code == 416:
-                return []
-            response.raise_for_status()
-            payload = _load_json(response.content)
-        return [dict(row) for row in payload if isinstance(row, dict)] if isinstance(payload, list) else []
+            for _ in range(2):
+                order_expr = self._pk_order(table, desc=desc)
+                response = self._get(
+                    client,
+                    table,
+                    params={
+                        "select": "*",
+                        "order": order_expr,
+                        "limit": str(int(limit)),
+                    },
+                )
+                if _is_missing_column_error(response, self.key_columns(table)[0]):
+                    fallback = self._fallback_keys(table)
+                    if fallback is not None:
+                        self._resolved_keys[table] = fallback
+                        continue
+                if response.status_code == 416:
+                    return []
+                response.raise_for_status()
+                payload = _load_json(response.content)
+                rows = (
+                    [dict(row) for row in payload if isinstance(row, dict)]
+                    if isinstance(payload, list)
+                    else []
+                )
+                if (
+                    rows
+                    and self.key_columns(table)[0] not in rows[0]
+                    and (fallback := self._fallback_keys(table)) is not None
+                ):
+                    self._resolved_keys[table] = fallback
+                    continue
+                return rows
+        return []
 
     def time_bounds(self, table: str) -> tuple[str | None, str | None]:
         time_col = TABLE_TIME_COLUMNS.get(table)
@@ -365,11 +439,13 @@ def _upsert_migration_rows(
     conn: Any,
     table: str,
     rows: list[dict[str, Any]],
+    *,
+    key_columns: tuple[str, ...] | None = None,
 ) -> int:
     if not rows:
         return 0
     _, sql, _, Jsonb = import_psycopg()
-    pk_cols = list(TABLE_PRIMARY_KEYS[table])
+    pk_cols = list(key_columns or TABLE_PRIMARY_KEYS[table])
     jsonb_cols = TABLE_JSONB_COLUMNS.get(table, frozenset())
     allowed_cols = set(TABLE_COLUMNS[table])
 
@@ -413,15 +489,17 @@ def _upsert_migration_rows(
         action=conflict_action,
     )
 
+    batch_params = []
+    for row in rows:
+        params = []
+        for col in columns:
+            val = row.get(col)
+            if val is not None and col in jsonb_cols:
+                val = Jsonb(val, dumps=_dump_jsonb)
+            params.append(val)
+        batch_params.append(params)
     with conn.cursor() as cur:
-        for row in rows:
-            params = []
-            for col in columns:
-                val = row.get(col)
-                if val is not None and col in jsonb_cols:
-                    val = Jsonb(val, dumps=_dump_jsonb)
-                params.append(val)
-            cur.execute(stmt, params)
+        cur.executemany(stmt, batch_params)
     return len(rows)
 
 
@@ -430,6 +508,14 @@ def _reset_identity_sequence(conn: Any, table: str) -> None:
         return
     _, sql, _, _ = import_psycopg()
     with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = %s "
+            "AND column_name = 'id' AND is_identity = 'YES'",
+            (table,),
+        )
+        if cur.fetchone() is None:
+            return
         # RESTART participates in the import transaction, unlike setval().
         relation = sql.Identifier("public", table)
         cur.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(relation))
@@ -492,9 +578,27 @@ def migrate_supabase_to_postgres(
                 table_rows = 0
                 table_pages = 0
                 emit(f"[migrate] reading {table}")
+                if table == "device_wake_state":
+                    # Preserve source updated_at on idempotent re-imports without
+                    # altering normal runtime writes; transaction rollback restores
+                    # the trigger automatically on any failure.
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "ALTER TABLE public.device_wake_state DISABLE TRIGGER USER"
+                        )
                 for page in source.iter_pages(table, page_size=page_size):
                     table_pages += 1
-                    table_rows += _upsert_migration_rows(conn, table, page)
+                    table_rows += _upsert_migration_rows(
+                        conn,
+                        table,
+                        page,
+                        key_columns=source.key_columns(table),
+                    )
+                if table == "device_wake_state":
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "ALTER TABLE public.device_wake_state ENABLE TRIGGER USER"
+                        )
                 migrated_counts[table] = table_rows
                 pages_by_table[table] = table_pages
                 emit(
@@ -544,6 +648,8 @@ def verify_migration(
         for table in selected_tables:
             src_count = source.count_rows(table)
             src_min, src_max = source.time_bounds(table)
+            src_first = source.fetch_edge_rows(table, limit=sample_size, desc=False)
+            src_last = source.fetch_edge_rows(table, limit=sample_size, desc=True)
 
             with conn.cursor() as cur:
                 cur.execute(
@@ -570,7 +676,7 @@ def verify_migration(
                     dst_min = _normalize_timestamp_for_compare(bounds.get("min_t"))
                     dst_max = _normalize_timestamp_for_compare(bounds.get("max_t"))
 
-                pk_cols = TABLE_PRIMARY_KEYS[table]
+                pk_cols = source.key_columns(table)
                 asc_order = sql.SQL(", ").join(
                     sql.SQL("{} ASC").format(sql.Identifier(col)) for col in pk_cols
                 )
@@ -593,9 +699,6 @@ def verify_migration(
                     (int(sample_size),),
                 )
                 dst_last = cur.fetchall()
-
-            src_first = source.fetch_edge_rows(table, limit=sample_size, desc=False)
-            src_last = source.fetch_edge_rows(table, limit=sample_size, desc=True)
 
             mismatches = [
                 *[{"edge": "first", **m} for m in _compare_rows(table, src_first, dst_first)],

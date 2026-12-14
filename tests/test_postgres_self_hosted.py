@@ -1700,3 +1700,337 @@ def test_least_privilege_app_role_and_non_superuser_owner_migration_role(
             cur.execute(f"DROP DATABASE IF EXISTS {db_name}")
             cur.execute(f"DROP ROLE IF EXISTS {app_user}")
             cur.execute(f"DROP ROLE IF EXISTS {owner_user}")
+
+
+def test_legacy_schema_compatibility_migration_verification_and_wake_trigger(
+    pg_dsn: str,
+) -> None:
+    """Synthetic regression covering legacy DB shapes observed in production rehearsal:
+    - heart_rate_samples & spo2_samples with natural PK (source, measured_at) and NO id column
+    - xiaomi_sync_state with nullable source_check_detail = NULL
+    - body_measurements with optional height_cm/body_temperature_c/skin_temperature_c (exact Decimal)
+    - xiaomi_sync_jobs with optional updated_at
+    - device_wake_state idempotent re-migration preserving updated_at without breaking runtime trigger
+    - idempotent upgrade of an already-bootstrapped PostgreSQL DB via init_postgres_schema()
+    """
+    from decimal import Decimal
+
+    legacy_tables: dict[str, list[dict[str, Any]]] = {
+        "heart_rate_samples": [
+            {
+                "source": "xiaomi",
+                "measured_at": "2026-09-16T00:00:00+00:00",
+                "bpm": 61,
+                "source_record_id": "hr-leg-1",
+                "raw": {"k": 1},
+                "created_at": "2026-09-16T00:01:00+00:00",
+            },
+            {
+                "source": "xiaomi",
+                "measured_at": "2026-09-16T00:05:00+00:00",
+                "bpm": 72,
+                "source_record_id": "hr-leg-2",
+                "raw": {"k": 2},
+                "created_at": "2026-09-16T00:06:00+00:00",
+            },
+            {
+                "source": "xiaomi",
+                "measured_at": "2026-09-16T00:10:00+00:00",
+                "bpm": 83,
+                "source_record_id": "hr-leg-3",
+                "raw": {"k": 3},
+                "created_at": "2026-09-16T00:11:00+00:00",
+            },
+        ],
+        "spo2_samples": [
+            {
+                "source": "xiaomi",
+                "measured_at": "2026-09-16T01:00:00+00:00",
+                "percent": 98.5,
+                "source_record_id": "spo2-leg-1",
+                "raw": {"k": 1},
+                "created_at": "2026-09-16T01:01:00+00:00",
+            },
+        ],
+        "xiaomi_sync_state": [
+            {
+                "source": "xiaomi",
+                "key": "steps",
+                "discovered": True,
+                "initial_backfill_complete": True,
+                "next_start_time": 1789516800,
+                "source_checked_at": "2026-09-16T02:00:00+00:00",
+                "source_check_status": "success",
+                "source_latest_at": "2026-09-16T01:00:00+00:00",
+                "next_recheck_at": "2026-09-16T02:30:00+00:00",
+                "empty_check_count": 0,
+                "source_check_detail": None,
+                "created_at": "2026-09-16T02:00:00+00:00",
+                "updated_at": "2026-09-16T02:00:00+00:00",
+            },
+        ],
+        "body_measurements": [
+            {
+                "id": 5,
+                "source": "xiaomi",
+                "source_record_id": "bm-leg-1",
+                "measured_at": "2026-09-16T03:00:00+00:00",
+                "height_cm": Decimal("172.5123456789012345"),
+                "weight_kg": Decimal("61.2345678901234567"),
+                "bmi": Decimal("20.57"),
+                "body_fat_pct": Decimal("18.4"),
+                "muscle_mass_kg": Decimal("46.2"),
+                "bone_mass_kg": Decimal("2.8"),
+                "body_water_pct": Decimal("58.1"),
+                "basal_metabolism_kcal": Decimal("1450"),
+                "body_temperature_c": Decimal("36.65"),
+                "skin_temperature_c": Decimal("35.875"),
+                "raw": {"exact": Decimal("0.1234567890123456789")},
+                "created_at": "2026-09-16T03:01:00+00:00",
+            },
+        ],
+        "xiaomi_sync_jobs": [
+            {
+                "job_id": "job-leg-1",
+                "metric": "steps",
+                "status": "completed",
+                "created_at": "2026-09-16T04:00:00+00:00",
+                "started_at": "2026-09-16T04:00:01+00:00",
+                "completed_at": "2026-09-16T04:00:05+00:00",
+                "result": {"ok": True},
+                "error": None,
+                "updated_at": "2026-09-16T04:00:06+00:00",
+            },
+        ],
+        "device_wake_state": [
+            {
+                "device": "primary_phone",
+                "last_unlock_at": "2026-09-15T06:00:00+00:00",
+                "source": "automate_unlock",
+                "updated_at": "2026-09-15T06:00:05+00:00",
+            },
+        ],
+    }
+
+    no_id_tables = {"heart_rate_samples", "spo2_samples"}
+
+    def _encode_json(obj: Any) -> bytes:
+        from mi_health_link.migrate_postgres import _dump_jsonb
+
+        return _dump_jsonb(obj).encode("utf-8")
+
+    def legacy_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        table = request.url.path.rsplit("/", 1)[-1]
+        params = request.url.params
+        select = params.get("select", "*")
+        order_expr = params.get("order") or ""
+
+        # Simulate PostgREST 42703 undefined_column when querying `id` on legacy tables
+        if table in no_id_tables:
+            select_cols = [c.strip() for c in select.split(",") if c.strip()]
+            order_cols = [p.strip().partition(".")[0] for p in order_expr.split(",") if p.strip()]
+            if "id" in select_cols or "id" in order_cols:
+                return httpx.Response(
+                    400,
+                    json={
+                        "code": "42703",
+                        "message": f"column {table}.id does not exist",
+                    },
+                )
+
+        rows = [dict(r) for r in legacy_tables.get(table, [])]
+        for key, val in params.multi_items():
+            if val == "not.is.null":
+                rows = [r for r in rows if r.get(key) is not None]
+        if order_expr:
+            for part in reversed([p.strip() for p in order_expr.split(",") if p.strip()]):
+                col, _, direction = part.partition(".")
+                rows.sort(
+                    key=lambda r: (r.get(col) is None, str(r.get(col))),
+                    reverse=(direction == "desc"),
+                )
+        total = len(rows)
+        offset = int(params.get("offset") or 0)
+        limit = int(params.get("limit") or max(total, 1))
+        sliced = rows[offset : offset + limit]
+        if select != "*":
+            cols = [c.strip() for c in select.split(",") if c.strip()]
+            sliced = [{c: r.get(c) for c in cols} for r in sliced]
+        content_range = f"*/{total}" if not sliced else f"{offset}-{offset + len(sliced) - 1}/{total}"
+        return httpx.Response(
+            200,
+            content=_encode_json(sliced),
+            headers={"Content-Range": content_range, "Content-Type": "application/json"},
+        )
+
+    transport = httpx.MockTransport(legacy_handler)
+    selected = list(legacy_tables.keys())
+
+    # 1. Simulate an existing older PostgreSQL DB (pre-upgrade) and verify idempotent schema upgrade
+    with connect_postgres(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "ALTER TABLE public.body_measurements "
+                "DROP COLUMN IF EXISTS height_cm, "
+                "DROP COLUMN IF EXISTS body_temperature_c, "
+                "DROP COLUMN IF EXISTS skin_temperature_c"
+            )
+            cur.execute("ALTER TABLE public.xiaomi_sync_jobs DROP COLUMN IF EXISTS updated_at")
+            cur.execute(
+                "ALTER TABLE public.xiaomi_sync_state "
+                "ALTER COLUMN source_check_detail SET NOT NULL"
+            )
+        conn.commit()
+    init_postgres_schema(pg_dsn)
+
+    # 2. Dry-run handles legacy no-id tables without failing on 42703
+    dry = migrate_supabase_to_postgres(
+        source_url="https://synthetic.supabase.example",
+        source_key="sb_secret_synthetic",
+        target_dsn=pg_dsn,
+        tables=selected,
+        dry_run=True,
+        transport=transport,
+    )
+    assert dry["tables"]["heart_rate_samples"] == 3
+    assert dry["tables"]["spo2_samples"] == 1
+
+    # 3. First migration (multi-page on heart_rate_samples with page_size=2) + verification
+    mig1 = migrate_supabase_to_postgres(
+        source_url="https://synthetic.supabase.example",
+        source_key="sb_secret_synthetic",
+        target_dsn=pg_dsn,
+        tables=selected,
+        page_size=2,
+        transport=transport,
+    )
+    assert mig1["status"] == "completed"
+    assert mig1["pages"]["heart_rate_samples"] == 2
+    ver1 = verify_migration(
+        source_url="https://synthetic.supabase.example",
+        source_key="sb_secret_synthetic",
+        target_dsn=pg_dsn,
+        tables=selected,
+        transport=transport,
+    )
+    assert ver1["ok"] is True
+
+    # Verify exact Decimal precision on newly added body_measurements columns & NULL source_check_detail
+    with connect_postgres(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT height_cm, weight_kg, body_temperature_c, skin_temperature_c "
+                "FROM public.body_measurements WHERE id = 5"
+            )
+            bm_row = cur.fetchone()
+            assert bm_row["height_cm"] == Decimal("172.5123456789012345")
+            assert bm_row["weight_kg"] == Decimal("61.2345678901234567")
+            assert bm_row["body_temperature_c"] == Decimal("36.65")
+            assert bm_row["skin_temperature_c"] == Decimal("35.875")
+
+            cur.execute(
+                "SELECT source_check_detail FROM public.xiaomi_sync_state "
+                "WHERE source = 'xiaomi' AND key = 'steps'"
+            )
+            assert cur.fetchone()["source_check_detail"] is None
+
+            cur.execute("SELECT updated_at FROM public.xiaomi_sync_jobs WHERE job_id = 'job-leg-1'")
+            assert cur.fetchone()["updated_at"] == datetime(2026, 9, 16, 4, 0, 6, tzinfo=timezone.utc)
+
+    # 4. Idempotent re-migration MUST preserve device_wake_state.updated_at (trigger bypassed during import)
+    #    and keep legacy no-id heart_rate_samples/spo2_samples idempotent
+    mig2 = migrate_supabase_to_postgres(
+        source_url="https://synthetic.supabase.example",
+        source_key="sb_secret_synthetic",
+        target_dsn=pg_dsn,
+        tables=selected,
+        page_size=2,
+        transport=transport,
+    )
+    assert mig2["status"] == "completed"
+    ver2 = verify_migration(
+        source_url="https://synthetic.supabase.example",
+        source_key="sb_secret_synthetic",
+        target_dsn=pg_dsn,
+        tables=selected,
+        transport=transport,
+    )
+    assert ver2["ok"] is True
+
+    with connect_postgres(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT last_unlock_at, updated_at FROM public.device_wake_state "
+                "WHERE device = 'primary_phone'"
+            )
+            wake_row = cur.fetchone()
+            assert wake_row["last_unlock_at"] == datetime(2026, 9, 15, 6, 0, 0, tzinfo=timezone.utc)
+            assert wake_row["updated_at"] == datetime(2026, 9, 15, 6, 0, 5, tzinfo=timezone.utc)
+
+    # 5. Normal daily writes after migration MUST still execute keep_latest_device_unlock trigger!
+    wake_store = PostgresWakeStore(dsn=pg_dsn)
+    t_newer = datetime(2026, 9, 16, 7, 0, 0, tzinfo=timezone.utc)
+    t_older = datetime(2026, 9, 15, 5, 0, 0, tzinfo=timezone.utc)
+    wake_store.save_unlock(device="primary_phone", observed_at=t_newer)
+    wake_store.save_unlock(device="primary_phone", observed_at=t_older)
+    assert wake_store.latest_unlock_at("primary_phone") == t_newer
+    with connect_postgres(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT updated_at FROM public.device_wake_state WHERE device = 'primary_phone'"
+            )
+            assert cur.fetchone()["updated_at"] > datetime(2026, 9, 15, 6, 0, 5, tzinfo=timezone.utc)
+
+    # 6. SQL failure during device_wake_state migration MUST surface real CheckViolation (NOT
+    #    InFailedSqlTransaction) and rollback cleanly with trigger STILL enabled!
+    bad_wake = {
+        "device_wake_state": [
+            {
+                "device": "primary_phone",
+                "last_unlock_at": "2026-09-17T08:00:00+00:00",
+                "source": "invalid_source_violates_check",
+                "updated_at": "2026-09-17T08:00:05+00:00",
+            },
+        ],
+    }
+    with pytest.raises(Exception) as bad_exc:
+        migrate_supabase_to_postgres(
+            source_url="https://synthetic.supabase.example",
+            source_key="sb_secret_synthetic",
+            target_dsn=pg_dsn,
+            tables=["device_wake_state"],
+            init_schema=False,
+            transport=_MockSupabasePostgREST(bad_wake).transport(),
+        )
+    assert type(bad_exc.value).__name__ == "CheckViolation"
+    # Trigger must still be enabled after rollback (older unlock must not regress last_unlock_at)
+    wake_store.save_unlock(device="primary_phone", observed_at=t_older)
+    assert wake_store.latest_unlock_at("primary_phone") == t_newer
+
+    # 7. New heart_rate insert after migrating legacy no-id rows auto-generates id > max(id)
+    store = PostgresStore(dsn=pg_dsn)
+    assert store.upsert_normalized_record({
+        "key": "heart_rate",
+        "sid": "watch-1",
+        "time": int(datetime(2026, 9, 17, 0, 0, 0, tzinfo=timezone.utc).timestamp()),
+        "value": {"bpm": 66},
+    }) is True
+    with connect_postgres(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS cnt, MAX(id) AS max_id FROM public.heart_rate_samples")
+            hr_stats = cur.fetchone()
+            assert hr_stats["cnt"] == 4
+            assert hr_stats["max_id"] >= 4
+
+    # 8. Empty legacy no-id table also resolves fallback cleanly
+    legacy_tables["spo2_samples"] = []
+    dry_empty = migrate_supabase_to_postgres(
+        source_url="https://synthetic.supabase.example",
+        source_key="sb_secret_synthetic",
+        target_dsn=pg_dsn,
+        tables=["spo2_samples"],
+        dry_run=True,
+        transport=transport,
+    )
+    assert dry_empty["tables"]["spo2_samples"] == 0

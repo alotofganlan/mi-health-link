@@ -87,6 +87,7 @@ create table if not exists public.body_measurements (
     source text not null,
     source_record_id text not null,
     measured_at timestamptz not null,
+    height_cm numeric,
     weight_kg numeric,
     bmi numeric,
     body_fat_pct numeric,
@@ -94,10 +95,17 @@ create table if not exists public.body_measurements (
     bone_mass_kg numeric,
     body_water_pct numeric,
     basal_metabolism_kcal numeric,
+    body_temperature_c numeric,
+    skin_temperature_c numeric,
     raw jsonb not null default '{}'::jsonb,
     created_at timestamptz not null default now(),
     unique (source, source_record_id)
 );
+
+alter table public.body_measurements
+    add column if not exists height_cm numeric,
+    add column if not exists body_temperature_c numeric,
+    add column if not exists skin_temperature_c numeric;
 
 create index if not exists body_measurements_measured_idx
     on public.body_measurements (source, measured_at desc);
@@ -191,11 +199,14 @@ create table if not exists public.xiaomi_sync_state (
     source_latest_at timestamptz,
     next_recheck_at timestamptz,
     empty_check_count integer not null default 0 check (empty_check_count >= 0),
-    source_check_detail jsonb not null default '{}'::jsonb,
+    source_check_detail jsonb default '{}'::jsonb,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     primary key (source, key)
 );
+
+alter table public.xiaomi_sync_state
+    alter column source_check_detail drop not null;
 
 create table if not exists public.xiaomi_sync_jobs (
     job_id text primary key,
@@ -207,8 +218,12 @@ create table if not exists public.xiaomi_sync_jobs (
     started_at timestamptz,
     completed_at timestamptz,
     result jsonb,
-    error text
+    error text,
+    updated_at timestamptz
 );
+
+alter table public.xiaomi_sync_jobs
+    add column if not exists updated_at timestamptz;
 
 create index if not exists xiaomi_sync_jobs_metric_completed_idx
     on public.xiaomi_sync_jobs (metric, completed_at desc);
