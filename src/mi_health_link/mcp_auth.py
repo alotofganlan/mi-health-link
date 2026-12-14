@@ -29,7 +29,9 @@ class CompositeTokenVerifier(TokenVerifier):
         return await self.legacy.verify_token(token)
 
 
-class SupabaseTokenVerifier(TokenVerifier):
+class JWTTokenVerifier(TokenVerifier):
+    """Verify RS256/ES256 JWTs from any OIDC/OAuth 2.1 issuer (Keycloak, Supabase, etc.)."""
+
     def __init__(
         self,
         settings: MCPSettings,
@@ -45,12 +47,17 @@ class SupabaseTokenVerifier(TokenVerifier):
 
     @staticmethod
     def _verification_key(item: dict[str, Any]) -> tuple[str, Any] | None:
+        use = item.get("use")
+        if use not in (None, "sig"):
+            return None
         alg = item.get("alg")
         kty = item.get("kty")
-        if alg == "RS256" and kty == "RSA":
-            return alg, RSAAlgorithm.from_jwk(item)
-        if alg == "ES256" and kty == "EC":
-            return alg, ECAlgorithm.from_jwk(item)
+        if kty == "RSA" and alg in (None, "RS256"):
+            return "RS256", RSAAlgorithm.from_jwk(item)
+        if kty == "EC" and alg in (None, "ES256"):
+            if alg is None and item.get("crv") != "P-256":
+                return None
+            return "ES256", ECAlgorithm.from_jwk(item)
         return None
 
     async def _load_keys(self, *, force: bool = False) -> dict[str, tuple[str, Any]]:
@@ -63,7 +70,7 @@ class SupabaseTokenVerifier(TokenVerifier):
             return self._keys
 
         async with httpx.AsyncClient(timeout=10.0, transport=self.transport) as client:
-            response = await client.get(self.settings.supabase_jwks_url)
+            response = await client.get(self.settings.oauth_jwks_url)
             response.raise_for_status()
             payload = response.json()
 
@@ -134,8 +141,8 @@ class SupabaseTokenVerifier(TokenVerifier):
                 token,
                 key=key,
                 algorithms=[algorithm],
-                issuer=self.settings.supabase_issuer_url,
-                audience=self.settings.supabase_audience,
+                issuer=self.settings.oauth_issuer_url,
+                audience=self.settings.oauth_audience,
                 options={"require": ["sub", "iss", "aud", "exp"]},
             )
         except jwt.PyJWTError:
@@ -149,7 +156,7 @@ class SupabaseTokenVerifier(TokenVerifier):
         if any(scope not in scopes for scope in self.required_scopes):
             return None
 
-        client_id = claims.get("client_id")
+        client_id = claims.get("client_id") or claims.get("azp")
         if not isinstance(client_id, str) or not client_id:
             client_id = subject
 
@@ -164,7 +171,10 @@ class SupabaseTokenVerifier(TokenVerifier):
             expires_at=expires_at,
             subject=subject,
             claims={
-                "iss": self.settings.supabase_issuer_url,
-                "aud": self.settings.supabase_audience,
+                "iss": self.settings.oauth_issuer_url,
+                "aud": self.settings.oauth_audience,
             },
         )
+
+
+SupabaseTokenVerifier = JWTTokenVerifier

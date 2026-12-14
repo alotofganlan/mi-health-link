@@ -43,6 +43,8 @@ class Settings:
     user_agent: str
     pass_token: str | None = None
     device_id: str | None = None
+    database_url: str | None = None
+    storage_backend: str = "auto"
 
     @property
     def health_host(self) -> str:
@@ -55,6 +57,17 @@ class Settings:
 def load_settings() -> Settings:
     load_dotenv()
     region = os.getenv("XIAOMI_REGION", "cn").strip().lower()
+    raw_backend = (os.getenv("STORAGE_BACKEND") or "auto").strip().lower() or "auto"
+    if raw_backend in {"postgresql", "pg"}:
+        raw_backend = "postgres"
+    if raw_backend not in {"auto", "postgres", "supabase"}:
+        raise ValueError(
+            f"Unsupported STORAGE_BACKEND: {raw_backend!r} "
+            "(expected 'auto', 'postgres', or 'supabase')"
+        )
+    database_url = (
+        os.getenv("DATABASE_URL") or os.getenv("POSTGRES_DSN") or ""
+    ).strip() or None
     return Settings(
         supabase_url=(os.getenv("SUPABASE_URL") or "").rstrip("/") or None,
         supabase_service_role_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY") or None,
@@ -65,6 +78,8 @@ def load_settings() -> Settings:
         user_agent=os.getenv("XIAOMI_USER_AGENT") or DEFAULT_USER_AGENT,
         pass_token=(os.getenv("XIAOMI_PASS_TOKEN") or "").strip() or None,
         device_id=(os.getenv("XIAOMI_DEVICE_ID") or "").strip() or None,
+        database_url=database_url,
+        storage_backend=raw_backend,
     )
 
 

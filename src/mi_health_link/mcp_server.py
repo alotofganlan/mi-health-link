@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
@@ -10,11 +11,13 @@ import math
 import os
 import re
 import secrets
+import sys
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+from dotenv import find_dotenv, load_dotenv
 from mcp.server import MCPServer
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
@@ -26,9 +29,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import load_settings
 from .daily_reports import DAILY_KEYS, fetch_daily_reports
-from .mcp_auth import SupabaseTokenVerifier
+from .mcp_auth import JWTTokenVerifier, SupabaseTokenVerifier
 from .mcp_bundle import HealthBundleService
-from .mcp_config import MCPSettings, load_mcp_settings
+from .mcp_config import (
+    LocalMCPSettings,
+    MCPSettings,
+    load_local_mcp_settings,
+    load_mcp_settings,
+)
 from .mcp_coverage import (
     classify_coverage,
     ranges_cover_window,
@@ -40,6 +48,7 @@ from .intensity_write import repair_intensity_window
 from .morning_health import MorningHealthService
 from .oauth_consent import oauth_consent_response, oauth_consent_script_response
 from .sleep_summary import build_sleep_summary
+from .storage import build_health_reader, build_wake_store
 from .wake_context import WakeContextService
 from .wake_endpoints import LocationUpdateService, UnlockProbeService
 from .wake_payloads import parse_location_update_payload, parse_unlock_payload
@@ -558,26 +567,40 @@ class MCPDiagnosticsMiddleware:
         return len(tools)
 
 
-def _default_health_reader(settings: MCPSettings) -> NormalizedHealthReader:
+def _default_health_reader(settings: MCPSettings | LocalMCPSettings) -> Any:
     app_settings = load_settings()
-    service_role_key = app_settings.supabase_service_role_key
-    if not service_role_key:
-        raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is required for health data queries")
-    url = app_settings.supabase_url or settings.supabase_project_url
-    return NormalizedHealthReader(url, service_role_key)
+    fallback_url = getattr(settings, "supabase_project_url", None)
+    reader = build_health_reader(
+        app_settings,
+        fallback_supabase_url=fallback_url,
+        supabase_cls=NormalizedHealthReader,
+    )
+    if reader is None:
+        raise RuntimeError(
+            "Storage backend is required for health data queries "
+            "(configure DATABASE_URL or SUPABASE_SERVICE_ROLE_KEY)"
+        )
+    return reader
 
 
-def _wake_store(settings: MCPSettings) -> WakeStore:
+def _wake_store(settings: MCPSettings | LocalMCPSettings) -> Any:
     app_settings = load_settings()
-    service_role_key = app_settings.supabase_service_role_key
-    if not service_role_key:
-        raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is required for wake endpoints")
-    url = app_settings.supabase_url or settings.supabase_project_url
-    return WakeStore(url, service_role_key)
+    fallback_url = getattr(settings, "supabase_project_url", None)
+    store = build_wake_store(
+        app_settings,
+        fallback_supabase_url=fallback_url,
+        supabase_cls=WakeStore,
+    )
+    if store is None:
+        raise RuntimeError(
+            "Storage backend is required for wake endpoints "
+            "(configure DATABASE_URL or SUPABASE_SERVICE_ROLE_KEY)"
+        )
+    return store
 
 
 def _default_wake_probe_service(
-    settings: MCPSettings,
+    settings: MCPSettings | LocalMCPSettings,
     manager: SyncJobManager | None,
 ) -> UnlockProbeService:
     store = _wake_store(settings)
@@ -588,24 +611,24 @@ def _default_wake_probe_service(
     )
 
 
-def _default_location_update_service(settings: MCPSettings) -> LocationUpdateService:
+def _default_location_update_service(
+    settings: MCPSettings | LocalMCPSettings,
+) -> LocationUpdateService:
     return LocationUpdateService(
         store=_wake_store(settings),
         weather=WakeWeather(),
     )
 
 
-def _default_wake_context_service(settings: MCPSettings) -> WakeContextService:
-    app_settings = load_settings()
-    service_role_key = app_settings.supabase_service_role_key
-    if not service_role_key:
-        raise RuntimeError("SUPABASE_SERVICE_ROLE_KEY is required for wake context")
-    url = app_settings.supabase_url or settings.supabase_project_url
-    reader = NormalizedHealthReader(url, service_role_key)
+def _default_wake_context_service(
+    settings: MCPSettings | LocalMCPSettings,
+) -> WakeContextService:
+    reader = _default_health_reader(settings)
+    store = _wake_store(settings)
     timezone_name = os.getenv("WAKE_TIMEZONE", "Asia/Shanghai")
     report_timezone = ZoneInfo(timezone_name)
     return WakeContextService(
-        store=WakeStore(url, service_role_key),
+        store=store,
         weather=WakeWeather(),
         health=MorningHealthService(
             reader=reader,
@@ -635,32 +658,17 @@ def _wait_for_sync(manager: SyncJobManager, timeout_seconds: float = 180.0) -> d
     raise TimeoutError("Xiaomi synchronization did not finish within 180 seconds")
 
 
-def create_mcp_server(
-    settings: MCPSettings,
+def _register_mcp_tools(
+    mcp: MCPServer,
+    settings: MCPSettings | LocalMCPSettings,
     *,
-    token_verifier: TokenVerifier | None = None,
     health_reader: Any | None = None,
-    sync_manager: SyncJobManager | None = None,
+    manager: SyncJobManager | None = None,
     sync_runner: Callable[[], dict[str, object]] | None = None,
-    wake_probe_service: Any | None = None,
-    location_update_service: Any | None = None,
     wake_context_service: Any | None = None,
     intensity_repair_runner: Callable[..., dict[str, object]] | None = None,
     daily_report_fetcher: Callable[[list[str], date, date], Any] | None = None,
-) -> MCPServer:
-    verifier = token_verifier or SupabaseTokenVerifier(settings)
-    manager = sync_manager or (None if sync_runner is not None else get_default_sync_manager())
-    mcp = MCPServer(
-        "Xiaomi Health",
-        description="Private normalized health data access plus Xiaomi synchronization tools.",
-        token_verifier=verifier,
-        auth=AuthSettings(
-            issuer_url=AnyHttpUrl(settings.supabase_issuer_url),
-            resource_server_url=AnyHttpUrl(settings.public_url),
-            required_scopes=list(settings.required_scopes),
-        ),
-    )
-    background_tasks: set[asyncio.Task[Any]] = set()
+) -> None:
 
     @mcp.tool()
     def get_available_metrics() -> dict[str, object]:
@@ -955,6 +963,74 @@ def create_mcp_server(
             """Return recent-sync or historical-backfill job status."""
             return manager.status(job_id)
 
+
+def create_stdio_mcp_server(
+    settings: LocalMCPSettings | None = None,
+    *,
+    health_reader: Any | None = None,
+    sync_manager: SyncJobManager | None = None,
+    sync_runner: Callable[[], dict[str, object]] | None = None,
+    wake_context_service: Any | None = None,
+    intensity_repair_runner: Callable[..., dict[str, object]] | None = None,
+    daily_report_fetcher: Callable[[list[str], date, date], Any] | None = None,
+) -> MCPServer:
+    """Create a local-only stdio MCP server (no HTTP listener, no remote exposure)."""
+    resolved = settings or load_local_mcp_settings()
+    manager = sync_manager or (None if sync_runner is not None else get_default_sync_manager())
+    mcp = MCPServer(
+        "Xiaomi Health",
+        description="Private normalized health data access plus Xiaomi synchronization tools.",
+    )
+    _register_mcp_tools(
+        mcp,
+        resolved,
+        health_reader=health_reader,
+        manager=manager,
+        sync_runner=sync_runner,
+        wake_context_service=wake_context_service,
+        intensity_repair_runner=intensity_repair_runner,
+        daily_report_fetcher=daily_report_fetcher,
+    )
+    return mcp
+
+
+def create_mcp_server(
+    settings: MCPSettings,
+    *,
+    token_verifier: TokenVerifier | None = None,
+    health_reader: Any | None = None,
+    sync_manager: SyncJobManager | None = None,
+    sync_runner: Callable[[], dict[str, object]] | None = None,
+    wake_probe_service: Any | None = None,
+    location_update_service: Any | None = None,
+    wake_context_service: Any | None = None,
+    intensity_repair_runner: Callable[..., dict[str, object]] | None = None,
+    daily_report_fetcher: Callable[[list[str], date, date], Any] | None = None,
+) -> MCPServer:
+    verifier = token_verifier or JWTTokenVerifier(settings)
+    manager = sync_manager or (None if sync_runner is not None else get_default_sync_manager())
+    mcp = MCPServer(
+        "Xiaomi Health",
+        description="Private normalized health data access plus Xiaomi synchronization tools.",
+        token_verifier=verifier,
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl(settings.oauth_issuer_url),
+            resource_server_url=AnyHttpUrl(settings.public_url),
+            required_scopes=list(settings.required_scopes),
+        ),
+    )
+    _register_mcp_tools(
+        mcp,
+        settings,
+        health_reader=health_reader,
+        manager=manager,
+        sync_runner=sync_runner,
+        wake_context_service=wake_context_service,
+        intensity_repair_runner=intensity_repair_runner,
+        daily_report_fetcher=daily_report_fetcher,
+    )
+    background_tasks: set[asyncio.Task[Any]] = set()
+
     @mcp.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> JSONResponse:
         active_sync_jobs = 0
@@ -1075,6 +1151,9 @@ def create_mcp_app(
     settings: MCPSettings,
     *,
     token_verifier: TokenVerifier | None = None,
+    health_reader: Any | None = None,
+    sync_manager: SyncJobManager | None = None,
+    sync_runner: Callable[[], dict[str, object]] | None = None,
     wake_probe_service: Any | None = None,
     location_update_service: Any | None = None,
     wake_context_service: Any | None = None,
@@ -1083,6 +1162,9 @@ def create_mcp_app(
     mcp = create_mcp_server(
         settings,
         token_verifier=token_verifier,
+        health_reader=health_reader,
+        sync_manager=sync_manager,
+        sync_runner=sync_runner,
         wake_probe_service=wake_probe_service,
         location_update_service=location_update_service,
         wake_context_service=wake_context_service,
@@ -1097,11 +1179,42 @@ def create_mcp_app(
     return MCPDiagnosticsMiddleware(app)
 
 
-def main() -> None:
-    import uvicorn
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mi-health-link-mcp")
+    parser.add_argument(
+        "--transport",
+        choices=("http", "stdio"),
+        default=None,
+        help="Transport mode: 'http' (remote OAuth-protected Streamable HTTP, default) or 'stdio' (local process pipe).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv or [])
+    load_dotenv(dotenv_path=find_dotenv(usecwd=True) or None)
+    env_transport = (os.getenv("MCP_TRANSPORT") or "http").strip().lower() or "http"
+    if env_transport == "streamable-http":
+        env_transport = "http"
+    transport = args.transport or env_transport
+    if transport not in {"http", "stdio"}:
+        raise ValueError(
+            f"Unsupported MCP_TRANSPORT: {transport!r} (expected 'http' or 'stdio')"
+        )
 
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    if transport == "stdio":
+        # Keep stdout strictly clean for MCP JSON-RPC frames.
+        logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
+        local_settings = load_local_mcp_settings()
+        mcp = create_stdio_mcp_server(local_settings)
+        mcp.run(transport="stdio")
+        return
+
+    import uvicorn
+
     settings = load_mcp_settings()
     app = create_mcp_app(settings)
     uvicorn.run(
@@ -1112,5 +1225,9 @@ def main() -> None:
     )
 
 
+def cli() -> None:
+    main(sys.argv[1:])
+
+
 if __name__ == "__main__":
-    main()
+    cli()

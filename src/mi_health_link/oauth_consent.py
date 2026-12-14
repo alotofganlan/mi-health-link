@@ -37,6 +37,12 @@ def _content_security_policy(settings: MCPSettings) -> str:
 
 
 def oauth_consent_response(request: Request, settings: MCPSettings) -> Response:
+    if not settings.has_supabase_consent:
+        return PlainTextResponse(
+            "OAuth consent is handled by the configured external authorization server.",
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
     if not request.query_params.get("authorization_id"):
         return PlainTextResponse("Missing authorization_id", status_code=400)
 

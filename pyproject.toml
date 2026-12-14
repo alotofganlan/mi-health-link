@@ -14,6 +14,7 @@ dependencies = [
   "mcp>=2.0,<2.1",
   "uvicorn>=0.52,<0.53",
   "PyJWT[crypto]>=2.13,<3",
+  "psycopg[binary]>=3.2,<4",
 ]
 
 [project.scripts]
@@ -24,10 +25,10 @@ mi-health-link-s4-audit = "mi_health_link.s4_audit:main"
 mi-health-link-auto-sync = "mi_health_link.auto_sync:main"
 mi-health-link-nightscout-sync = "mi_health_link.nightscout_sync:main"
 mi-health-link-blood-glucose = "mi_health_link.blood_glucose_cli:main"
-mi-health-link-mcp = "mi_health_link.mcp_server:main"
+mi-health-link-mcp = "mi_health_link.mcp_server:cli"
 
 [tool.setuptools.package-data]
-mi_health_link = ["static/*.html", "static/*.js"]
+mi_health_link = ["static/*.html", "static/*.js", "static/*.sql"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
