@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timezone
+from decimal import Decimal
 import json
 import os
 import sys
@@ -20,10 +21,27 @@ from .postgres_schema import (
     connect_postgres,
     import_psycopg,
     init_postgres_schema,
-    serialize_pg_row,
-    serialize_pg_value,
     validate_table_and_columns,
 )
+
+
+def _load_json(data: str | bytes) -> Any:
+    # Keep integer tokens as Python ints and fractional/exponent tokens exact.
+    return json.loads(data, parse_float=Decimal)
+
+
+def _dump_jsonb(value: Any) -> str:
+    """Emit Decimal as an unquoted JSON number without a binary float conversion."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Non-finite JSON number")
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ",".join(map(_dump_jsonb, value)) + "]"
+    if isinstance(value, dict):
+        items = (json.dumps(key) + ":" + _dump_jsonb(item) for key, item in value.items())
+        return "{" + ",".join(items) + "}"
+    return json.dumps(value, allow_nan=False)
 
 
 def _normalize_timestamp_for_compare(value: Any) -> str | None:
@@ -54,10 +72,8 @@ def _canonical_jsonb_value(value: Any) -> Any:
         return ("null", None)
     if isinstance(value, bool):
         return ("bool", value)
-    if isinstance(value, int):
-        return ("num", float(value))
-    if isinstance(value, float):
-        return ("num", value)
+    if isinstance(value, (int, Decimal, float)):
+        return ("num", Decimal(str(value)) if isinstance(value, float) else value)
     if isinstance(value, str):
         return ("str", value)
     if isinstance(value, list):
@@ -81,10 +97,8 @@ def _normalize_field_for_compare(table: str, column: str, value: Any) -> Any:
     if column in TABLE_JSONB_COLUMNS.get(table, ()):
         # Preserve exact JSONB scalar/object types: do NOT json.loads() raw JSON strings.
         return _canonical_jsonb_value(value)
-    if isinstance(value, bool):
-        return ("bool", value)
-    if isinstance(value, (int, float)):
-        return ("num", float(value))
+    if isinstance(value, (bool, int, Decimal, float)):
+        return _canonical_jsonb_value(value)
     if isinstance(value, datetime):
         return _normalize_timestamp_for_compare(value)
     if isinstance(value, date):
@@ -207,7 +221,7 @@ class ReadOnlySupabaseSource:
             if response.status_code == 416:
                 return 0
             response.raise_for_status()
-            rows = response.json()
+            rows = _load_json(response.content)
             fallback = len(rows) if isinstance(rows, list) else 0
             return _content_range_total(response, fallback)
 
@@ -250,7 +264,7 @@ class ReadOnlySupabaseSource:
                     if known_total is not None and known_total != resp_total:
                         raise RuntimeError(f"Source count changed while reading {table}")
                     known_total = resp_total
-                rows = response.json()
+                rows = _load_json(response.content)
                 if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
                     raise ValueError(f"Invalid page for {table} at offset {offset}")
                 if known_total is not None and offset + len(rows) > known_total:
@@ -288,7 +302,7 @@ class ReadOnlySupabaseSource:
             if response.status_code == 416:
                 return []
             response.raise_for_status()
-            payload = response.json()
+            payload = _load_json(response.content)
         return [dict(row) for row in payload if isinstance(row, dict)] if isinstance(payload, list) else []
 
     def time_bounds(self, table: str) -> tuple[str | None, str | None]:
@@ -307,7 +321,7 @@ class ReadOnlySupabaseSource:
                 },
             )
             first_resp.raise_for_status()
-            first_rows = first_resp.json()
+            first_rows = _load_json(first_resp.content)
 
             last_resp = self._get(
                 client,
@@ -320,7 +334,7 @@ class ReadOnlySupabaseSource:
                 },
             )
             last_resp.raise_for_status()
-            last_rows = last_resp.json()
+            last_rows = _load_json(last_resp.content)
 
         min_val = (
             _normalize_timestamp_for_compare(first_rows[0].get(time_col))
@@ -405,7 +419,7 @@ def _upsert_migration_rows(
             for col in columns:
                 val = row.get(col)
                 if val is not None and col in jsonb_cols:
-                    val = Jsonb(val)
+                    val = Jsonb(val, dumps=_dump_jsonb)
                 params.append(val)
             cur.execute(stmt, params)
     return len(rows)
@@ -519,12 +533,14 @@ def verify_migration(
         source_key,
         transport=transport,
     )
-    _, sql, _, _ = import_psycopg()
+    psycopg, sql, _, _ = import_psycopg()
 
     report_tables: dict[str, dict[str, Any]] = {}
     all_ok = True
 
     with connect_postgres(target_dsn) as conn:
+        # Scope decoding to verification. Keep native NUMERIC values out of API serializers.
+        psycopg.types.json.set_json_loads(_load_json, context=conn)
         for table in selected_tables:
             src_count = source.count_rows(table)
             src_min, src_max = source.time_bounds(table)
@@ -551,12 +567,8 @@ def verify_migration(
                         )
                     )
                     bounds = cur.fetchone() or {}
-                    dst_min = _normalize_timestamp_for_compare(
-                        serialize_pg_value(bounds.get("min_t"))
-                    )
-                    dst_max = _normalize_timestamp_for_compare(
-                        serialize_pg_value(bounds.get("max_t"))
-                    )
+                    dst_min = _normalize_timestamp_for_compare(bounds.get("min_t"))
+                    dst_max = _normalize_timestamp_for_compare(bounds.get("max_t"))
 
                 pk_cols = TABLE_PRIMARY_KEYS[table]
                 asc_order = sql.SQL(", ").join(
@@ -572,7 +584,7 @@ def verify_migration(
                     ).format(table=sql.Identifier(table), order=asc_order),
                     (int(sample_size),),
                 )
-                dst_first = [serialize_pg_row(dict(row)) for row in cur.fetchall()]
+                dst_first = cur.fetchall()
 
                 cur.execute(
                     sql.SQL(
@@ -580,7 +592,7 @@ def verify_migration(
                     ).format(table=sql.Identifier(table), order=desc_order),
                     (int(sample_size),),
                 )
-                dst_last = [serialize_pg_row(dict(row)) for row in cur.fetchall()]
+                dst_last = cur.fetchall()
 
             src_first = source.fetch_edge_rows(table, limit=sample_size, desc=False)
             src_last = source.fetch_edge_rows(table, limit=sample_size, desc=True)
