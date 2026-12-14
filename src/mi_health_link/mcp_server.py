@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, timezone
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta, timezone
+import inspect
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import time
 from typing import Any, Callable
@@ -21,6 +25,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import load_settings
+from .daily_reports import DAILY_KEYS, fetch_daily_reports
 from .mcp_auth import SupabaseTokenVerifier
 from .mcp_bundle import HealthBundleService
 from .mcp_config import MCPSettings, load_mcp_settings
@@ -54,6 +59,422 @@ XIAOMI_SYNC_METRICS = tuple(
 )
 
 SUPPORTED_METRICS = tuple(sorted(METRIC_SOURCES))
+
+MAX_DAILY_REPORT_DAYS = 31
+DAILY_REPORTS_FETCH_TIMEOUT_SECONDS = 30.0
+SLEEP_DAILY_REPORT_TIMEOUT_SECONDS = 15.0
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+_DAILY_REPORT_SENSITIVE_KEYS = frozenset({
+    "uid",
+    "user_id",
+    "userid",
+    "c_user_id",
+    "sid",
+    "did",
+    "device_id",
+    "mac",
+    "mac_address",
+    "token",
+    "service_token",
+    "pass_token",
+    "ssecurity",
+    "cookie",
+    "cookies",
+    "phone",
+    "email",
+    "real_name",
+    "id_card",
+})
+_DAILY_REPORT_VERBOSE_LIST_KEYS = frozenset({
+    "segment_details",
+    "segments",
+    "items",
+    "samples",
+    "points",
+    "details",
+    "stage_details",
+    "raw_data",
+    "waveform",
+    "ecg_data",
+    "signal",
+    "wave",
+})
+
+
+def _parse_strict_iso_date(value: Any, field_name: str) -> date:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be an ISO date (YYYY-MM-DD)")
+    text = value.strip()
+    if not _ISO_DATE_RE.fullmatch(text):
+        raise ValueError(f"{field_name} must be an ISO date (YYYY-MM-DD)")
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be an ISO date (YYYY-MM-DD)") from exc
+
+
+def _resolve_daily_report_window(
+    start_day: str | None,
+    end_day: str | None,
+    report_timezone: ZoneInfo,
+) -> tuple[date, date]:
+    has_start = start_day is not None and (not isinstance(start_day, str) or bool(start_day.strip()))
+    has_end = end_day is not None and (not isinstance(end_day, str) or bool(end_day.strip()))
+
+    if not has_start and not has_end:
+        today = datetime.now(report_timezone).date()
+        return today, today
+    if not has_start and has_end:
+        raise ValueError("start_day is required when end_day is provided")
+
+    resolved_start = _parse_strict_iso_date(start_day, "start_day")
+    resolved_end = (
+        _parse_strict_iso_date(end_day, "end_day") if has_end else resolved_start
+    )
+    if resolved_end < resolved_start:
+        raise ValueError("end_day must be on or after start_day")
+    day_count = (resolved_end - resolved_start).days + 1
+    if day_count > MAX_DAILY_REPORT_DAYS:
+        raise ValueError(
+            f"Date range cannot exceed {MAX_DAILY_REPORT_DAYS} days (inclusive); "
+            f"requested {day_count} days"
+        )
+    return resolved_start, resolved_end
+
+
+def _validate_daily_report_metrics(metrics: list[str] | None) -> list[str]:
+    if metrics is None:
+        return list(DAILY_KEYS)
+    if not isinstance(metrics, list):
+        raise ValueError("metrics must be a list of supported daily report keys")
+    if not metrics:
+        raise ValueError(
+            f"metrics must not be empty; supported metrics: {', '.join(DAILY_KEYS)}"
+        )
+    supported_set = set(DAILY_KEYS)
+    invalid = [repr(item) for item in metrics if not isinstance(item, str) or item not in supported_set]
+    if invalid:
+        raise ValueError(
+            f"Unsupported daily report metric(s): {', '.join(invalid)}. "
+            f"Supported metrics: {', '.join(DAILY_KEYS)}"
+        )
+    return list(dict.fromkeys(metrics))
+
+
+def _sanitize_error_code(raw_error: Any, default: str = "upstream_fetch_error") -> str:
+    if isinstance(raw_error, str):
+        candidate = raw_error.strip()
+        if _SAFE_ERROR_CODE_RE.fullmatch(candidate):
+            return candidate
+    return default
+
+
+def _strip_sensitive_keys(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or k.lower() in _DAILY_REPORT_SENSITIVE_KEYS:
+                continue
+            cleaned[k] = _strip_sensitive_keys(v)
+        return cleaned
+    if isinstance(value, list):
+        return [_strip_sensitive_keys(item) for item in value]
+    return value
+
+
+def _approx_json_size(value: Any) -> int:
+    try:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _compact_daily_value(
+    value: Any,
+    *,
+    metric: str,
+    multi_day: bool,
+    compacted_fields: set[str],
+    depth: int = 0,
+) -> Any:
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or k.lower() in _DAILY_REPORT_SENSITIVE_KEYS:
+                continue
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                out[k] = v
+                continue
+            if isinstance(v, (int, float)):
+                if isinstance(v, float) and not math.isfinite(v):
+                    continue
+                out[k] = v
+                continue
+            if isinstance(v, str):
+                if v != "":
+                    out[k] = v
+                continue
+            if isinstance(v, Mapping):
+                nested = _compact_daily_value(
+                    v,
+                    metric=metric,
+                    multi_day=multi_day,
+                    compacted_fields=compacted_fields,
+                    depth=depth + 1,
+                )
+                if isinstance(nested, dict) and nested:
+                    out[k] = nested
+                continue
+            if isinstance(v, list):
+                if not v:
+                    continue
+                key_lower = k.lower()
+                is_verbose_key = key_lower in _DAILY_REPORT_VERBOSE_LIST_KEYS
+                should_compact = False
+                if multi_day:
+                    if is_verbose_key or len(v) > 48 or _approx_json_size(v) > 4096:
+                        should_compact = True
+                else:
+                    if depth >= 1 and is_verbose_key and (
+                        len(v) > 20 or _approx_json_size(v) > 2048
+                    ):
+                        should_compact = True
+                    elif len(v) > 100 or _approx_json_size(v) > 16384:
+                        should_compact = True
+
+                if should_compact:
+                    count_key = f"{k}_count"
+                    if count_key not in out:
+                        out[count_key] = len(v)
+                    compacted_fields.add(f"{metric}.{k}")
+                    continue
+
+                cleaned_items: list[Any] = []
+                for item in v:
+                    cleaned_item = _compact_daily_value(
+                        item,
+                        metric=metric,
+                        multi_day=multi_day,
+                        compacted_fields=compacted_fields,
+                        depth=depth + 1,
+                    )
+                    if cleaned_item is not None and cleaned_item != {} and cleaned_item != []:
+                        cleaned_items.append(cleaned_item)
+                if cleaned_items:
+                    out[k] = cleaned_items
+        return out
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+    if isinstance(value, str):
+        return value if value != "" else None
+    if isinstance(value, list):
+        cleaned_list = [
+            item
+            for item in (
+                _compact_daily_value(
+                    el,
+                    metric=metric,
+                    multi_day=multi_day,
+                    compacted_fields=compacted_fields,
+                    depth=depth + 1,
+                )
+                for el in value
+            )
+            if item is not None and item != {} and item != []
+        ]
+        return cleaned_list or None
+    return None
+
+
+async def _invoke_daily_report_fetcher(
+    fetcher: Callable[[list[str], date, date], Any],
+    keys: list[str],
+    start_day: date,
+    end_day: date,
+    *,
+    timeout_seconds: float,
+) -> Any:
+    if inspect.iscoroutinefunction(fetcher):
+        return await asyncio.wait_for(
+            fetcher(keys, start_day, end_day),
+            timeout=timeout_seconds,
+        )
+    result = await asyncio.wait_for(
+        asyncio.to_thread(fetcher, keys, start_day, end_day),
+        timeout=timeout_seconds,
+    )
+    if inspect.isawaitable(result):
+        return await asyncio.wait_for(result, timeout=timeout_seconds)
+    return result
+
+
+def _extract_sleep_daily_report(
+    raw_payload: Any,
+    target_date: date,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw_payload, Mapping):
+        return None, "invalid_daily_report_payload"
+
+    day_iso = target_date.isoformat()
+    raw_days = raw_payload.get("days")
+    day_entry = raw_days.get(day_iso) if isinstance(raw_days, Mapping) else None
+    sleep_value = day_entry.get("sleep") if isinstance(day_entry, Mapping) else None
+
+    daily_report: dict[str, Any] | None = None
+    if isinstance(sleep_value, Mapping):
+        cleaned = _strip_sensitive_keys(sleep_value)
+        if isinstance(cleaned, dict) and cleaned:
+            daily_report = cleaned
+
+    daily_report_error: str | None = None
+    raw_errors = raw_payload.get("errors")
+    if isinstance(raw_errors, Mapping):
+        raw_err = raw_errors.get("sleep")
+        if raw_err is None and daily_report is None and raw_errors:
+            raw_err = next(iter(raw_errors.values()), None)
+        if raw_err is not None:
+            daily_report_error = _sanitize_error_code(raw_err)
+
+    return daily_report, daily_report_error
+
+
+def _format_daily_reports_response(
+    raw_payload: Any,
+    *,
+    start_day: date,
+    end_day: date,
+    requested_metrics: list[str],
+    timezone_name: str,
+    fallback_error: str | None = None,
+) -> dict[str, object]:
+    day_count = (end_day - start_day).days + 1
+    expected_days = [
+        (start_day + timedelta(days=offset)).isoformat()
+        for offset in range(day_count)
+    ]
+
+    days_out: dict[str, dict[str, Any]] = {}
+    errors_out: dict[str, str] = {}
+    empty_days: list[str] = []
+    present_counts: dict[str, int] = {metric: 0 for metric in requested_metrics}
+    compacted_fields: set[str] = set()
+    source_name = "xiaomi_daily_report"
+
+    if fallback_error is not None:
+        errors_out = {metric: fallback_error for metric in requested_metrics}
+        empty_days = list(expected_days)
+    elif not isinstance(raw_payload, Mapping):
+        errors_out = {
+            metric: "invalid_daily_report_payload" for metric in requested_metrics
+        }
+        empty_days = list(expected_days)
+    else:
+        raw_source = raw_payload.get("source")
+        if isinstance(raw_source, str) and raw_source.strip():
+            source_name = raw_source.strip()
+
+        raw_errors = raw_payload.get("errors")
+        if isinstance(raw_errors, Mapping):
+            for err_key, err_val in raw_errors.items():
+                if not isinstance(err_key, str) or not err_key:
+                    continue
+                if err_key in requested_metrics or _SAFE_ERROR_CODE_RE.fullmatch(err_key):
+                    errors_out[err_key] = _sanitize_error_code(err_val)
+
+        raw_days = raw_payload.get("days")
+        raw_days_map = raw_days if isinstance(raw_days, Mapping) else {}
+        multi_day = day_count > 1
+
+        for day_iso in expected_days:
+            raw_day_entry = raw_days_map.get(day_iso)
+            if not isinstance(raw_day_entry, Mapping):
+                empty_days.append(day_iso)
+                continue
+            day_metrics: dict[str, Any] = {}
+            for metric in requested_metrics:
+                raw_metric_val = raw_day_entry.get(metric)
+                if not isinstance(raw_metric_val, Mapping):
+                    continue
+                compacted = _compact_daily_value(
+                    raw_metric_val,
+                    metric=metric,
+                    multi_day=multi_day,
+                    compacted_fields=compacted_fields,
+                )
+                if isinstance(compacted, dict) and compacted:
+                    day_metrics[metric] = compacted
+                    present_counts[metric] += 1
+            if day_metrics:
+                days_out[day_iso] = day_metrics
+            else:
+                empty_days.append(day_iso)
+
+    metrics_missing_all_days = [
+        metric for metric in requested_metrics if present_counts[metric] == 0
+    ]
+    missing_all_set = set(metrics_missing_all_days)
+    partial_day_missing: dict[str, list[str]] = {}
+    for day_iso, day_metrics in days_out.items():
+        missing_for_day = [
+            metric
+            for metric in requested_metrics
+            if metric not in day_metrics and metric not in missing_all_set
+        ]
+        if missing_for_day:
+            partial_day_missing[day_iso] = missing_for_day
+
+    return {
+        "start_day": start_day.isoformat(),
+        "end_day": end_day.isoformat(),
+        "day_count": day_count,
+        "timezone": timezone_name,
+        "requested_metrics": list(requested_metrics),
+        "days": days_out,
+        "errors": errors_out,
+        "missing": {
+            "empty_days": empty_days,
+            "metrics_missing_all_days": metrics_missing_all_days,
+            "partial_day_missing": partial_day_missing,
+            "note": (
+                "Metrics without data for a date are omitted from days[date]. "
+                "Check errors for upstream fetch failures; absence without an error "
+                "means no Xiaomi daily report data was returned for that day/metric."
+            ),
+        },
+        "compaction": {
+            "multi_day": day_count > 1,
+            "compacted_fields": sorted(compacted_fields),
+            "note": (
+                "Verbose segment/detail arrays were summarized via *_count fields to keep "
+                "responses compact; query a single day for full segment details."
+                if compacted_fields
+                else "No verbose detail arrays required compaction."
+            ),
+        },
+        "source": source_name,
+        "provenance": {
+            "fetch_mode": "on_demand_xiaomi_cloud",
+            "storage": "not_persisted_to_db",
+            "metric_keys_count": len(DAILY_KEYS),
+            "report_categories_count": 9,
+            "heart_rate_note": (
+                "heart_rate includes daily heart rate and heart rate zone aggregates "
+                "(9 verified Xiaomi daily report categories across 8 metric keys)."
+            ),
+            "units_note": (
+                "Original Xiaomi daily report field names and numeric values are preserved "
+                "without unit guessing."
+            ),
+        },
+    }
 
 
 class MCPDiagnosticsMiddleware:
@@ -225,6 +646,7 @@ def create_mcp_server(
     location_update_service: Any | None = None,
     wake_context_service: Any | None = None,
     intensity_repair_runner: Callable[..., dict[str, object]] | None = None,
+    daily_report_fetcher: Callable[[list[str], date, date], Any] | None = None,
 ) -> MCPServer:
     verifier = token_verifier or SupabaseTokenVerifier(settings)
     manager = sync_manager or (None if sync_runner is not None else get_default_sync_manager())
@@ -282,22 +704,108 @@ def create_mcp_server(
         }
 
     @mcp.tool()
-    def get_sleep_summary(day: str | None = None) -> dict[str, object]:
+    async def get_daily_reports(
+        start_day: str | None = None,
+        end_day: str | None = None,
+        metrics: list[str] | None = None,
+    ) -> dict[str, object]:
+        """Fetch on-demand Xiaomi daily aggregate reports across 8 keys (9 categories; heart_rate includes heart rate zones) for up to 31 inclusive days."""
+        timezone_name = os.getenv("WAKE_TIMEZONE", "Asia/Shanghai")
+        report_timezone = ZoneInfo(timezone_name)
+        resolved_start, resolved_end = _resolve_daily_report_window(
+            start_day, end_day, report_timezone
+        )
+        resolved_metrics = _validate_daily_report_metrics(metrics)
+        fetcher = daily_report_fetcher or fetch_daily_reports
+
+        try:
+            raw_payload = await _invoke_daily_report_fetcher(
+                fetcher,
+                resolved_metrics,
+                resolved_start,
+                resolved_end,
+                timeout_seconds=DAILY_REPORTS_FETCH_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning("get_daily_reports fetch timed out")
+            return _format_daily_reports_response(
+                None,
+                start_day=resolved_start,
+                end_day=resolved_end,
+                requested_metrics=resolved_metrics,
+                timezone_name=report_timezone.key,
+                fallback_error="fetch_timeout",
+            )
+        except Exception as exc:
+            logger.warning(
+                "get_daily_reports fetch failed type=%s", type(exc).__name__
+            )
+            return _format_daily_reports_response(
+                None,
+                start_day=resolved_start,
+                end_day=resolved_end,
+                requested_metrics=resolved_metrics,
+                timezone_name=report_timezone.key,
+                fallback_error="daily_report_fetch_failed",
+            )
+
+        return _format_daily_reports_response(
+            raw_payload,
+            start_day=resolved_start,
+            end_day=resolved_end,
+            requested_metrics=resolved_metrics,
+            timezone_name=report_timezone.key,
+        )
+
+    @mcp.tool()
+    async def get_sleep_summary(day: str | None = None) -> dict[str, object]:
         """Return a Xiaomi Health-compatible daily sleep summary for a local sleep day (YYYY-MM-DD)."""
         timezone_name = os.getenv("WAKE_TIMEZONE", "Asia/Shanghai")
         report_timezone = ZoneInfo(timezone_name)
         if day is None or not str(day).strip():
             target_date = datetime.now(report_timezone).date()
         else:
-            try:
-                target_date = date.fromisoformat(str(day).strip())
-            except ValueError as exc:
-                raise ValueError("day must be an ISO date (YYYY-MM-DD)") from exc
+            target_date = _parse_strict_iso_date(day, "day")
         reader = health_reader or _default_health_reader(settings)
-        return build_sleep_summary(
+
+        daily_report: dict[str, Any] | None = None
+        daily_report_error: str | None = None
+
+        fetcher = (
+            daily_report_fetcher
+            if daily_report_fetcher is not None
+            else (None if health_reader is not None else fetch_daily_reports)
+        )
+        if fetcher is not None:
+            try:
+                raw_payload = await _invoke_daily_report_fetcher(
+                    fetcher,
+                    ["sleep"],
+                    target_date,
+                    target_date,
+                    timeout_seconds=SLEEP_DAILY_REPORT_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                logger.warning("get_sleep_summary daily_report fetch timed out")
+                daily_report_error = "fetch_timeout"
+            except Exception as exc:
+                logger.warning(
+                    "get_sleep_summary daily_report fetch failed type=%s",
+                    type(exc).__name__,
+                )
+                daily_report_error = "daily_report_fetch_failed"
+            else:
+                daily_report, daily_report_error = _extract_sleep_daily_report(
+                    raw_payload, target_date
+                )
+
+        return await asyncio.to_thread(
+            build_sleep_summary,
             reader=reader,
             day=target_date,
             timezone=report_timezone,
+            daily_report=daily_report,
+            daily_report_error=daily_report_error,
         )
 
     @mcp.tool()
@@ -570,6 +1078,7 @@ def create_mcp_app(
     wake_probe_service: Any | None = None,
     location_update_service: Any | None = None,
     wake_context_service: Any | None = None,
+    daily_report_fetcher: Callable[[list[str], date, date], Any] | None = None,
 ):
     mcp = create_mcp_server(
         settings,
@@ -577,6 +1086,7 @@ def create_mcp_app(
         wake_probe_service=wake_probe_service,
         location_update_service=location_update_service,
         wake_context_service=wake_context_service,
+        daily_report_fetcher=daily_report_fetcher,
     )
     app = mcp.streamable_http_app(
         host=settings.host,

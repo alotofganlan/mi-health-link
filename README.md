@@ -12,7 +12,8 @@
 | 从全新的 Supabase 和 VPS 开始部署 | [从零部署指南](DEPLOYMENT.md) |
 | 配置手机解锁和位置更新 | [Automate 完整流程](docs/AUTOMATE_FLOW.md) |
 | 让 Slack 自动触发 ChatGPT 晨报 | [Slack 自动触发晨报](docs/SLACK_SETUP.md) |
-| 查看每日睡眠汇总、评分回放与同龄对比规则 | [每日睡眠汇总说明](docs/sleep_summary.md) |
+| 查看按需每日汇总报告（8 键 9 类、31 天）规则 | [每日汇总报告说明](docs/daily_reports.md) |
+| 查看每日睡眠汇总、云端日报优先与可选回退规则 | [每日睡眠汇总说明](docs/sleep_summary.md) |
 | 查看已经完成和仍在设计的功能 | [项目现状](PROJECT_STATUS.md) |
 | 查看各版本公开更新内容 | [变更说明](CHANGELOG.md) |
 | 了解健康数据、位置和第三方服务的隐私边界 | [隐私与安全说明](PRIVACY.md) |
@@ -46,7 +47,8 @@ ChatGPT 中的 Xiaomi Health 应用
 - 定期同步并归一化 **41 项健康指标**（本次新增 **17 项**）：覆盖睡眠、步数、心率、静息心率、血氧、压力、体温、锻炼、体重、饮食、经期、血糖，以及 12 项扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`、`body_momentum`、`light_sensitivity_value`）和 5 项独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）；
 - 在 ChatGPT 中查询某一天的数据，或比较 7 天、30 天和更长时间的趋势；17 项新增指标均支持同步和 MCP 按需查询/回填，但默认不注入每日晨报快照，以避免重复统计、高密度数据噪音或暴露睡眠日记与医疗详情；
 - 通过 `get_cycle_summary` 与晨报上下文提供经期/排卵周期汇总，支持日历规则基线估计与可选的离线原生皮温算法回放（`algo_curse`）；
-- 通过 `get_sleep_summary` 提供兼容小米运动健康规则的每日睡眠汇总（睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签），可选启用离线原生睡眠评分回放（复用 `MI_HEALTH_MENSTRUAL_APK` 与 `.[menstrual-replay]`）及可选小米云同龄用户评分对比，未配置或不可用时自动安全降级；
+- 通过 `get_daily_reports` 按需向小米云只读拉取 **8 个键、9 类**每日汇总报告（`sleep`、`heart_rate` 含心率区间、`spo2`、`stress`、`steps`、`calories`、`valid_stand`、`intensity`），单次最多查询 **31 天**（含首尾）；不写入数据库、不改变原有原始查询与同步结构，不猜测字段单位，多天查询自动压缩明细数组；
+- 通过 `get_sleep_summary` 提供兼容小米运动健康规则的每日睡眠汇总（睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签）：默认优先按需读取小米云端每日睡眠报告获取官方评分、分期、生命体征与评估代码（**无需 APK**），仅在云端评分缺失或不可用时按需回退可选离线原生睡眠评分回放（复用 `MI_HEALTH_MENSTRUAL_APK` 与 `.[menstrual-replay]`）或已存评分，并支持可选小米云同龄用户评分对比；未配置或不可用时自动安全降级；
 - 生成包含昨晚睡眠、昨日健康、天气和趋势信息的晨报；
 - 通过 OAuth 限制只有指定的 Supabase 用户能够连接 MCP；
 - 可选接入 Nightscout、手机位置、Automate 和 Slack。
@@ -58,7 +60,7 @@ ChatGPT 中的 Xiaomi Health 应用
 - **仅供健康记录参考**：所有经期、排卵日与易孕期结果（无论来自日历基线还是原生算法回放）均**不用于避孕、医疗诊断或治疗**。
 - **排卵日不代表已确认**：小米 `algo_curse` 数据结构本身不含“已确认 / 回顾 / 预测”区分标志；排卵日早于查询日期（`as_of`）仅表示日期已过去，**不代表已确认排卵**。
 - **周期长度规则与回退**：沿用兼容小米运动健康 3.62.0 的优先级——历史记录满 4 次时由历史经期推算周期/经期长度，不足 4 次时回退云端 `curse` 配置；如果 App 预测开关关闭，输出仅作为本地参考估计。
-- **可选原生回放无默认 APK**：仓库只保留自主实现的离线沙箱回放与缓存校验代码，**不分发任何小米 APK 或原生 `.so` 二进制，也不内置默认 APK 路径**。未配置 `MI_HEALTH_MENSTRUAL_APK` 或未安装可选依赖 `.[menstrual-replay]` 时，周期汇总自动使用日历基线估计，每日睡眠汇总（`get_sleep_summary`）仍正常返回时长、分期、效率与规律性并跳过原生评分回放（回退已存评分或 `null`）；若需启用原生皮温回放或原生睡眠评分回放，须由用户自行提供合法获取的兼容版本 APK（内置 SHA-256 校验，仅兼容小米运动健康 3.62.0 对应库）。
+- **可选原生回放无默认 APK**：仓库只保留自主实现的离线沙箱回放与缓存校验代码，**不分发任何小米 APK 或原生 `.so` 二进制，也不内置默认 APK 路径**。每日睡眠汇总（`get_sleep_summary`）默认优先使用小米云端每日睡眠报告（**无需 APK**）；未配置 `MI_HEALTH_MENSTRUAL_APK` 或未安装可选依赖 `.[menstrual-replay]` 时，周期汇总自动使用日历基线估计，睡眠汇总在云端缺分时跳过原生评分回放并回退已存评分或 `null`；若需启用原生皮温回放或云端缺分时的原生睡眠评分回退，须由用户自行提供合法获取的兼容版本 APK（内置 SHA-256 校验，仅兼容小米运动健康 3.62.0 对应库）。
 - **可选小米云同龄睡眠对比**：`get_sleep_summary` 仅在获得有效睡眠评分（`1..100`）时，才会按需尝试向小米云发起只读查询以计算同龄用户分位（优先使用可选环境变量 `MI_HEALTH_USER_AGE` / `MI_HEALTH_USER_BIRTHDAY`，否则只读查询个人资料获取年龄，不猜测默认值）；若本地未配置小米凭据、缺少真实年龄、请求超时或接口不可用，自动安全降级为 `unavailable` 且不暴露凭据、年龄、生日或原始报错。
 
 仍在设计或尚未完全支持的内容包括小米日历和训练恢复时间标准化。具体进度见[项目现状](PROJECT_STATUS.md)，本次更新摘要见[变更说明](CHANGELOG.md)。
@@ -211,7 +213,7 @@ Nightscout 在这里是动态血糖仪和本项目之间的数据来源，Supaba
 默认核心安装只需要 `pip install -e .`（不依赖 `unicorn`、`pyelftools` 或 Node.js）：
 
 - **开发与测试依赖**：`.venv/bin/pip install -e ".[dev]"`（`pytest`、`respx`）；
-- **可选原生算法回放依赖**：`.venv/bin/pip install -e ".[menstrual-replay]"`（`unicorn`、`pyelftools`），仅当你需要使用自备合法小米运动健康 APK 进行离线经期皮温回放或离线睡眠评分回放时安装。
+- **可选原生算法回放依赖**：`.venv/bin/pip install -e ".[menstrual-replay]"`（`unicorn`、`pyelftools`），仅当你需要使用自备合法小米运动健康 APK 进行离线经期皮温回放，或在云端睡眠评分缺失时启用离线原生睡眠评分回退时安装。
 
 ```bash
 python3 -m venv .venv
@@ -274,7 +276,8 @@ gitleaks dir . --redact
 - [Automate 完整流程](docs/AUTOMATE_FLOW.md)：手机端所有 Block 的连接和参数；
 - [Slack 自动触发晨报](docs/SLACK_SETUP.md)：创建 Slack App、获取用户令牌、连接 ChatGPT、测试触发和排错；
 - [晨报唤醒说明](docs/WAKE_MONITOR.md)：解锁检测、位置与晨报生成规则；
-- [每日睡眠汇总说明](docs/sleep_summary.md)：`get_sleep_summary` 指标规则、可选原生评分回放与同龄对比降级说明。
+- [每日汇总报告说明](docs/daily_reports.md)：`get_daily_reports` 8 键 9 类按需云端查询、31 天窗口、空值语义与多天压缩说明；
+- [每日睡眠汇总说明](docs/sleep_summary.md)：`get_sleep_summary` 云端日报优先（无需 APK）、指标规则、缺分可选原生回退与同龄对比降级说明。
 
 ## 开源许可证
 

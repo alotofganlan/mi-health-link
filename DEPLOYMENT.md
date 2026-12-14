@@ -463,7 +463,7 @@ XIAOMI_AUTH_NTFY_TOKEN=
 
 ### 经期/排卵原生皮温算法回放（可选）
 
-默认部署已经提供基于历史经期与小米日历规则的周期估计，**无需安装额外依赖或准备 APK**。只有在你希望启用离线原生皮温算法回放（`algo_curse` 缓存）或 `get_sleep_summary` 的离线原生睡眠评分回放时，才需要执行本节：
+默认部署已经提供基于历史经期与小米日历规则的周期估计，以及优先读取小米云端每日睡眠报告的 `get_sleep_summary`（**无需安装额外依赖或准备 APK**）。只有在你希望启用离线原生皮温算法回放（`algo_curse` 缓存），或在云端睡眠评分缺失时启用 `get_sleep_summary` 的离线原生睡眠评分回退时，才需要执行本节：
 
 1. 安装可选依赖（`unicorn` 与 `pyelftools`）：
 
@@ -472,7 +472,7 @@ XIAOMI_AUTH_NTFY_TOKEN=
 ```
 
 2. 自行准备一份合法获取的兼容版本小米运动健康 Android APK（当前按 3.62.0 版本对应库做只读 SHA-256 校验：`lib/arm64-v8a/libmi-algo-menstrual.so` 与 `lib/arm64-v8a/libsleepquality.so`；本仓库不分发 APK 或任何 `.so` 二进制，也不内置默认 APK 路径），放到 VPS 的受保护目录并设置权限为 `600`。
-3. 在 `.env` 中显式配置路径（未配置时自动跳过原生回放，周期回退日历规则估计，睡眠汇总回退已存评分或无评分状态）：
+3. 在 `.env` 中显式配置路径（未配置时自动跳过原生回放，周期回退日历规则估计；`get_sleep_summary` 优先使用云端日报评分，云端缺分时回退已存评分或无评分状态）：
 
 ```dotenv
 MI_HEALTH_MENSTRUAL_APK=/path/to/your/mi-fitness.apk
@@ -494,14 +494,18 @@ MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS=7
 - `algo_curse` 不包含“已确认排卵”标志，所有周期与排卵日估计仅供健康记录参考，不用于避孕或医疗诊断；
 - 不要将 APK、`.so` 文件或本地 `algo_curse` 缓存提交到 Git。
 
-### 每日睡眠汇总（`get_sleep_summary`）与可选小米云同龄对比
+### 每日汇总报告（`get_daily_reports`）与每日睡眠汇总（`get_sleep_summary`）
 
-`get_sleep_summary` 工具默认开箱即用，**无需安装 `.[menstrual-replay]` 或配置 APK**：在无 APK 环境下仍会完整计算睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签。
+`get_daily_reports` 和 `get_sleep_summary` 默认开箱即用，**无需安装 `.[menstrual-replay]` 或配置 APK**：
 
-- **可选原生睡眠评分回放**：复用上方同一个 `.[menstrual-replay]` 可选依赖与 `MI_HEALTH_MENSTRUAL_APK` 环境变量；未配置或校验失败时自动回退数据库已存评分或 `score.value = null`，不影响基础睡眠统计。
-- **可选小米云同龄用户对比（`sleep_peer`）**：仅在 `get_sleep_summary` 获得有效整数评分（`1..100`）时才会按需触发，向小米云发起只读同龄分布查询并带短超时、内存缓存与失败冷却。可通过以下可选环境变量定制（全部留空即可使用默认行为）：
+- **按需云端每日汇总报告（`get_daily_reports`）**：按需只读查询小米云的 **8 键 9 类**每日汇总报告（`sleep`、`heart_rate` 含心率区间、`spo2`、`stress`、`steps`、`calories`、`valid_stand`、`intensity`），单次最多 **31 天**（含首尾）。结果经过白名单清洗与多天自动压缩，**不写入 Supabase**，仅保留短时内存缓存（默认 300 秒），不改变原有原始查询与同步逻辑，也不猜测字段单位。详见 [每日汇总报告说明](docs/daily_reports.md)。
+- **云端优先的每日睡眠汇总（`get_sleep_summary`）**：默认优先按需拉取小米云端每日睡眠报告获取官方睡眠评分、分期、生命体征与评估代码（**无需 APK**），结合本地归一化 `sleep_sessions` 计算主睡效率与 7 天入睡规律性；云端不可用时自动安全降级至本地记录。
+- **缺分可选原生睡眠评分回退**：仅当小米云端日报未返回有效睡眠评分（`1..100`）或拉取失败时，才会按需尝试复用上方 `.[menstrual-replay]` 与 `MI_HEALTH_MENSTRUAL_APK` 进行离线原生评分回退；未配置或校验失败时自动回退数据库已存评分或 `score.value = null`，不影响基础睡眠统计。
+- **可选小米云同龄用户对比（`sleep_peer`）**：仅在 `get_sleep_summary` 获得有效最终整数评分（`1..100`）时才会按需触发，向小米云发起只读同龄分布查询并带短超时、内存缓存与失败冷却。可通过以下可选环境变量定制（全部留空即可使用默认行为）：
 
 ```dotenv
+# 可选：按需拉取小米每日汇总报告的单次请求超时（秒，默认 5.0，范围 0.5..10.0）
+MI_HEALTH_DAILY_REPORT_TIMEOUT_SECONDS=
 # 可选：显式指定年龄或生日（YYYY-MM-DD）以跳过小米资料只读查询；未设置且云端无真实年龄时不猜测，安全降级
 MI_HEALTH_USER_AGE=
 MI_HEALTH_USER_BIRTHDAY=
@@ -509,7 +513,7 @@ MI_HEALTH_USER_BIRTHDAY=
 MI_HEALTH_SLEEP_PEER_TIMEOUT_SECONDS=
 ```
 
-当未配置小米凭据、无法获取真实年龄或小米云超时/不可用时，同龄对比自动降级为 `unavailable`，不会中断 `get_sleep_summary`。详见 [每日睡眠汇总说明](docs/sleep_summary.md)。
+当未配置小米凭据、无法获取真实年龄或小米云超时/不可用时，按需日报与同龄对比均会使用脱敏错误码安全降级，不会中断核心同步或本地睡眠统计。详见 [每日汇总报告说明](docs/daily_reports.md) 与 [每日睡眠汇总说明](docs/sleep_summary.md)。
 
 ### GitHub Actions
 

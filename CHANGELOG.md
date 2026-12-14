@@ -2,6 +2,16 @@
 
 本文件记录 `mi-health-link` 公开仓库的重要版本更新。
 
+## 2026-12-14 — 按需每日汇总报告（`get_daily_reports`）与 `get_sleep_summary` 云端日报优先接入
+
+- **新增按需云端每日汇总报告模块与 MCP 工具 `get_daily_reports`（`daily_reports.py` / `mcp_server.py`）**：
+  - 支持小米云 **8 个键、9 类**已验证每日汇总报告（`sleep`、`heart_rate` 含心率区间、`spo2`、`stress`、`steps`、`calories`、`valid_stand`、`intensity`），单次查询支持最多 **31 天**（含首尾）。
+  - 采用按需只读云端拉取模型（默认短时脱敏内存缓存与可控超时 `MI_HEALTH_DAILY_REPORT_TIMEOUT_SECONDS`），**不写入 Supabase**、不修改原有原始查询与同步结构，保留原始字段名与数值且**不猜测单位**，多天查询自动压缩明细数组并严格剥离账号/设备标识与敏感凭据。
+- **升级 `get_sleep_summary` 为云端日报优先（`sleep_summary.py` / `mcp_server.py`）**：
+  - 默认优先按需拉取小米云端每日睡眠报告获取官方评分、总时长、分期、生命体征与评估代码，**无需 APK 即可获取官方睡眠评分**，并严格区分全天总时长与主睡效率口径（`today_deep_ratio` 独立展示，不改写主睡分期占比）；本地缺失主睡时可由云端有效 `segment_details` 补齐。
+  - 仅在云端评分缺失、无效或拉取失败时，才按需回退可选离线原生睡眠评分回放（`sleep_replay`）或已存评分，且保留完整 `daily_report` 来源、差异与忽略字段审计信息。
+- **合成测试与文档**：新增 `test_daily_reports.py`、`test_daily_reports_mcp.py` 与 `test_sleep_summary.py` 云端日报覆盖测试（全部使用虚构合成数据，无联网、无真实账号、无 APK 可完整运行），新增 `docs/daily_reports.md`，并更新 `docs/sleep_summary.md`、`README.md`、`DEPLOYMENT.md`、`PRIVACY.md`、`PROJECT_STATUS.md` 与 `.env.example`。
+
 ## 2026-12-14 — 每日睡眠汇总（`get_sleep_summary`）、可选原生睡眠评分回放与同龄对比
 
 - **新增 MCP 工具 `get_sleep_summary`（`sleep_summary.py`）**：基于归一化 `sleep_sessions` 计算兼容小米运动健康规则的每日睡眠汇总，包括按醒来日跨日归组、重叠记录优先级去重、十分位最大余数分期占比、清醒次数、睡眠效率、7 天 IQR 入睡规律性及分项评估标签，并剥离设备 `sid` 与 `source_record_id`。
