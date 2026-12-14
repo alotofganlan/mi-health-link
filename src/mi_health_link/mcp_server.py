@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
+import hashlib
+from importlib.resources import files
 import inspect
 import json
 import logging
@@ -22,6 +25,7 @@ from mcp.server import MCPServer
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import Icon
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -58,6 +62,57 @@ from .wake_weather import WakeWeather
 
 
 logger = logging.getLogger(__name__)
+
+_ICON_FILENAME = "icon.png"
+_ICON_MEDIA_TYPE = "image/png"
+_ICON_SIZE = "180x180"
+
+
+def _load_server_icon_bytes() -> bytes:
+    return files("mi_health_link").joinpath(f"static/{_ICON_FILENAME}").read_bytes()
+
+
+def _server_icon_version() -> str:
+    return hashlib.sha256(_load_server_icon_bytes()).hexdigest()[:8]
+
+
+def _server_icon_url(public_url: str) -> str:
+    parsed = urlsplit(public_url)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("MCP_PUBLIC_URL must contain scheme and host")
+    return f"{parsed.scheme}://{parsed.netloc}/{_ICON_FILENAME}?v={_server_icon_version()}"
+
+
+def _server_icons_http(public_url: str) -> list[Icon]:
+    return [
+        Icon(
+            src=_server_icon_url(public_url),
+            mime_type=_ICON_MEDIA_TYPE,
+            sizes=[_ICON_SIZE],
+        )
+    ]
+
+
+def _server_icons_stdio() -> list[Icon]:
+    encoded = base64.b64encode(_load_server_icon_bytes()).decode("ascii")
+    return [
+        Icon(
+            src=f"data:{_ICON_MEDIA_TYPE};base64,{encoded}",
+            mime_type=_ICON_MEDIA_TYPE,
+            sizes=[_ICON_SIZE],
+        )
+    ]
+
+
+def _icon_response() -> Response:
+    return Response(
+        content=_load_server_icon_bytes(),
+        media_type=_ICON_MEDIA_TYPE,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 XIAOMI_SYNC_METRICS = tuple(
     sorted(
@@ -980,6 +1035,7 @@ def create_stdio_mcp_server(
     mcp = MCPServer(
         "Mi Health Link",
         description="Private normalized health data access plus Xiaomi synchronization tools.",
+        icons=_server_icons_stdio(),
     )
     _register_mcp_tools(
         mcp,
@@ -1012,6 +1068,7 @@ def create_mcp_server(
     mcp = MCPServer(
         "Mi Health Link",
         description="Private normalized health data access plus Xiaomi synchronization tools.",
+        icons=_server_icons_http(settings.public_url),
         token_verifier=verifier,
         auth=AuthSettings(
             issuer_url=AnyHttpUrl(settings.oauth_issuer_url),
@@ -1037,6 +1094,14 @@ def create_mcp_server(
         if manager is not None and hasattr(manager, "active_job_count"):
             active_sync_jobs = manager.active_job_count()
         return JSONResponse({"status": "ok", "active_sync_jobs": active_sync_jobs})
+
+    @mcp.custom_route("/icon.png", methods=["GET", "HEAD"])
+    async def server_icon(_: Request) -> Response:
+        return _icon_response()
+
+    @mcp.custom_route("/favicon.ico", methods=["GET", "HEAD"])
+    async def server_favicon(_: Request) -> Response:
+        return _icon_response()
 
     def wake_auth_error(request: Request) -> JSONResponse | None:
         expected = (os.getenv("WAKE_PROBE_TOKEN") or "").strip()

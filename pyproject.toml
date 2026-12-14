@@ -28,7 +28,7 @@ mi-health-link-blood-glucose = "mi_health_link.blood_glucose_cli:main"
 mi-health-link-mcp = "mi_health_link.mcp_server:cli"
 
 [tool.setuptools.package-data]
-mi_health_link = ["static/*.html", "static/*.js", "static/*.sql"]
+mi_health_link = ["static/*.html", "static/*.js", "static/*.sql", "static/*.png"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
