@@ -25,7 +25,7 @@ from mcp.server import MCPServer
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import Icon
+from mcp.types import Icon, ToolAnnotations
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -765,6 +765,19 @@ def _register_mcp_tools(
             **cycle,
             "menstruation_coverage": menstruation_coverage,
         }
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True, destructive_hint=False,
+            idempotent_hint=True, open_world_hint=True,
+        ),
+        structured_output=True,
+    )
+    async def get_user_profile(include_birth: bool = False) -> dict[str, object]:
+        """Read Xiaomi cloud profile, active rings and daily goals (steps, kcal, stand count, sleep minutes). Only request birth date when explicitly needed."""
+        from .user_profile import fetch_user_profile
+
+        return await asyncio.to_thread(fetch_user_profile, include_birth=include_birth)
 
     @mcp.tool()
     async def get_daily_reports(

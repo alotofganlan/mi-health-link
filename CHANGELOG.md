@@ -2,6 +2,10 @@
 
 本文件记录 `mi-health-link` 公开仓库的重要版本更新。
 
+## 未发布
+
+- 新增只读 MCP 工具 `get_user_profile`，可按需查询小米云个人资料、每日目标与当前活力三环。生日默认隐藏。
+
 ## 2026-12-14 — 按需每日汇总报告（`get_daily_reports`）与 `get_sleep_summary` 云端日报优先接入
 
 - **新增按需云端每日汇总报告模块与 MCP 工具 `get_daily_reports`（`daily_reports.py` / `mcp_server.py`）**：

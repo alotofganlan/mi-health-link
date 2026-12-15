@@ -74,6 +74,9 @@ ChatGPT 或本地客户端中的 Mi Health Link 应用
 - 定期同步并归一化 **41 项健康指标**（本次新增 **17 项**）：覆盖睡眠、步数、心率、静息心率、血氧、压力、体温、锻炼、体重、饮食、经期、血糖，以及 12 项扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`，以及默认不自动拉取、可按需显式指定同步的 `body_momentum`、`light_sensitivity_value`）和 5 项独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）；
 - 在 ChatGPT 中查询某一天的数据，或比较 7 天、30 天和更长时间的趋势；17 项新增指标均支持 MCP 按需查询/同步/回填，但默认不注入每日晨报快照，以避免重复统计、高密度数据噪音或暴露睡眠日记与医疗详情；其中 `body_momentum`（体动）与 `light_sensitivity_value`（光感）为每分钟一条的睡眠计划底层传感器数据，默认不自动拉取，仅在同时满足「开启睡眠计划（`sleep_wake_circle`）+ 绑定设备在小米云端动态下发的 `sleep_rhythm` 支持列表内 + 轻量探测到 `> 0` 真实数据」三重前置条件（或手动显式指定）时才拉取，且入库严格过滤 `<= 0`（0 和负数不写入数据库）；运动扩展指标同样只落库 `> 0` 有效值；
 - 通过 `get_cycle_summary` 与晨报上下文提供经期/排卵周期汇总，支持日历规则基线估计与可选的离线原生皮温算法回放（`algo_curse`）；
+- `get_user_profile` 按需读取小米云资料和目标。默认返回身高（cm）、资料体重和初始体重（kg）、性别、年龄及历史最高心率（bpm）。显式传入 `include_birth=true` 可查询生日。
+  - `regular_goal_list` 按云端顺序返回每一环的类型、目标和单位。`third_ring` 单列第三环，支持有效站立（次）或中高强度活动（分钟）。缺失时返回 `null`，未知类型保留字段编号。
+  - `daily_goals` 提供步数、热量（千卡）、有效站立（次）和睡眠（分钟）目标。展示三环时以 `regular_goal_list` 为准。
 - 通过 `get_daily_reports` 按需向小米云只读拉取 **8 个键、9 类**每日汇总报告（`sleep`、`heart_rate` 含心率区间、`spo2`、`stress`、`steps`、`calories`、`valid_stand`、`intensity`），单次最多查询 **31 天**（含首尾）；不写入数据库、不改变原有原始查询与同步结构，不猜测字段单位，多天查询自动压缩明细数组；
 - 通过 `get_sleep_summary` 提供兼容小米运动健康规则的每日睡眠汇总（睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签）：默认优先按需读取小米云端每日睡眠报告获取官方评分、分期、生命体征与评估代码（**无需 APK**），仅在云端评分缺失或不可用时按需回退可选离线原生睡眠评分回放（复用 `MI_HEALTH_MENSTRUAL_APK` 与 `.[menstrual-replay]`）或已存评分，并支持可选小米云同龄用户评分对比；未配置或不可用时自动安全降级；
 - 生成包含昨晚睡眠、昨日健康、天气和趋势信息的晨报；

@@ -91,6 +91,7 @@ OAuth 页面设置了 no-store、CSP、no-referrer、禁止 iframe 和 MIME 嗅�
 - 晨报日志只保留处理状态，不记录醒来时间、睡眠分钟数、报告编号或原始记录编号；
 - 新增独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）在归一化入库前会剥离账号/设备标识以及原始医疗波形或文件下载链接，且默认不注入每日晨报快照；
 - 可选原生皮温回放与可选原生睡眠评分回放均只读校验用户自备合法 APK 内的固定 SHA-256 库（`libmi-algo-menstrual.so`、`libsleepquality.so`），并在无外网、禁止系统调用的 Unicorn ARM64 沙箱中执行；下载皮温特征时仅允许 `https://*.fds.api.xiaomi.com` 主机并临时屏蔽 `httpx`/`httpcore` 调试日志；本地 `algo_curse` 缓存原子写入且权限固定为 `0600`；
+- `get_user_profile` 按需只读查询小米云，返回资料和目标白名单字段。默认隐藏生日，显式传入 `include_birth=true` 时才返回完整生日。不会返回姓名、账号和设备标识，也不会将资料写入数据库。调用方可以看到返回的个人资料。
 - `get_daily_reports` 与 `get_sleep_summary` 按需拉取的小米每日汇总报告仅做只读白名单清洗（不写入数据库），在缓存和返回前剥离 `uid`、`sid`、`did`、`dbKey`、`source_sid_list`、`source_record_id` 与令牌字段，并对上游异常与超时返回脱敏错误码；可选小米云同龄睡眠对比（`sleep_peer`）仅在存在有效睡眠评分时执行只读请求，返回结果与失败原因均经过脱敏，绝不暴露凭据、年龄、生日、文件路径或原始上游报错文本；
 - Slack 的错误文本会尝试隐藏已配置的令牌；
 - Slack 正常只发送 report_id 等触发元数据，健康内容由受保护的 MCP 读取。
