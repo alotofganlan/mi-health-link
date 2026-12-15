@@ -1,7 +1,7 @@
 # mi-health-link 项目现状
 
-> 更新日期：2026-12-14
-> 当前定位：单用户、自托管的个人健康数据同步与分析后端。它不是小米官方项目，也不是医疗器械。
+> 更新日期：2026-12-15
+> 当前定位：单用户、自托管的个人健康数据同步与分析后端（支持独立 PostgreSQL 16+ / Docker Compose，也兼容原有 Supabase）。它不是小米官方项目，也不是医疗器械。
 
 ## 这个项目解决什么问题
 
@@ -21,8 +21,11 @@ mi-health-link 从小米运动健康云端读取个人健康数据，将已验�
 
 ### 小米账号与同步
 
-- 交互式小米账号登录，以及 serviceToken、ssecurity、passToken 的本地保存。
-- passToken 自动刷新过期的小米健康会话。
+- 支持终端二维码扫码登录（默认）与 `--password` 密码登录，以及 `serviceToken`、`ssecurity`、`passToken` 的原子本地保存（`0600`）。
+- `passToken` 自动刷新过期的小米健康会话。
+- 云端动态设备能力门控（`source/get_source_list` + `product/get_config_info`，24 小时缓存、零硬编码型号表）：自动跳过设备不支持的硬件专属指标，仅在检测到皮肤温度手表时按需提示可选 APK 原生排卵回放。
+- 归一化入库防污染：自动拦截 2010 年前手表时钟异常记录、丢弃全 0 / 越界记录（成绩预测、跑力指数、单点心率/血氧/压力、连续心率/血氧、体动/光感），并置空未测出的生理子字段 `<= 0`（体重体成分、睡眠血氧/心率/HRV、皮温基线、锻炼基础与扩展字段）。
+- 官方多架构 Docker 镜像（非 root UID `10001`、只读根文件系统、内置健康检查、`sync-loop` 周期同步、`docker-compose.yml` 与 GHCR 发布工作流）。
 - 支持中国、新加坡、美国、德国、俄罗斯等小米健康区域。
 - 只把小米实际返回过的健康键加入发现注册表，避免把猜测的字段名当成真实数据。
 - 增量同步、历史回填、分页、检查点、失败状态和数据覆盖区间。
@@ -40,7 +43,7 @@ mi-health-link 从小米运动健康云端读取个人健康数据，将已验�
 - 体重和部分身体成分；
 - 锻炼记录、训练负荷、活力值、PAI 和跑步能力相关记录；
 - 经期边界、经期症状、原生皮温算法回放（`algo_curse`）与基础周期预测；
-- 扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`，以及默认不自动拉取、支持按需显式同步的睡眠计划高频传感器指标 `body_momentum`、`light_sensitivity_value`）；
+- 扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`，以及采用「睡眠计划激活 + 小米云端动态 `sleep_rhythm` 设备支持 + `> 0` 轻量探测」三重门控且入库过滤 `<= 0` 的 `body_momentum`、`light_sensitivity_value`）；
 - 独立端点睡眠画像、睡眠日记、节律与医疗记录（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`），同时支持自动增量同步及 MCP 按需查询/同步/回填，不注入每日晨报快照以避免重复统计或泄露日记与医疗详情；
 - 饮食、餐次与食物明细；
 - 单点血糖、Nightscout 数据和实验性的连续血糖镜像。

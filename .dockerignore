@@ -1,0 +1,54 @@
+# Version control & CI
+.git
+.gitignore
+.gitattributes
+.github
+.gitleaks.toml
+
+# Local virtual environments & Python caches
+.venv
+.venv*
+venv
+*venv*
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+dist
+build
+*.egg-info
+
+# Secrets, local state, credentials & third-party binaries (never copy into image)
+.env
+.env.*
+*credentials*.json
+xiaomi-credentials*.json
+presets.json
+*.apk
+*.so
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+backups/
+secrets/
+
+# Tests, docs, frontend build toolchain & host systemd/self-hosted assets
+tests/
+docs/
+web/
+node_modules/
+package.json
+package-lock.json
+deploy/self-hosted/
+deploy/*.service
+deploy/*.timer
+deploy/prepare-nightscout-auth.sh
+deploy/mi-health-link-nightscout-sync-runner.sh
+*.md
+!README.md

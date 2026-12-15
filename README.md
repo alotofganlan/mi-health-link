@@ -1,14 +1,38 @@
 # mi-health-link
 
+[![CI](https://github.com/alotofganlan/mi-health-link/actions/workflows/ci.yml/badge.svg)](https://github.com/alotofganlan/mi-health-link/actions/workflows/ci.yml)
+[![Docker Image](https://github.com/alotofganlan/mi-health-link/actions/workflows/docker.yml/badge.svg)](https://github.com/alotofganlan/mi-health-link/pkgs/container/mi-health-link)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 `mi-health-link`（显示名：**Mi Health Link**）是一个自托管的小米运动健康同步与 MCP 服务项目。它会把你的小米健康数据定期保存到自己的数据库（支持独立自托管 PostgreSQL 16+，也兼容原有 Supabase），并在 MCP 客户端或 ChatGPT 中添加一个名为 `Mi Health Link` 的自定义 MCP 应用（支持本地 `stdio` 或 Keycloak / Supabase OAuth 2.1 远程连接）。连接完成后，你可以直接让助手查询睡眠、活动、心率、锻炼和经期记录，也可以比较最近 7 天或 30 天的变化。
 
-项目目前按单用户方式设计，**不强依赖 Supabase**：本机使用只需自己的小米账号与自托管 PostgreSQL（通过 `stdio` 直连）；远程接入 ChatGPT 则需准备自己的小米账号、VPS、公网 HTTPS 域名，以及自托管 PostgreSQL + Keycloak（或传统 Supabase 项目）与 ChatGPT 授权。它不是小米官方项目，也不能代替医疗诊断或避孕建议。
+项目支持 **Docker 一键部署**与 **终端二维码扫码登录**，按单用户方式设计且**不强依赖 Supabase**：本机使用只需自己的小米账号与自托管 PostgreSQL（通过 `stdio` 直连）；远程接入 ChatGPT 则需准备自己的小米账号、VPS、公网 HTTPS 域名，以及自托管 PostgreSQL + Keycloak（或传统 Supabase 项目）与 ChatGPT 授权。它不是小米官方项目，也不能代替医疗诊断或避孕建议。
+
+## Docker 快速开始（推荐）
+
+官方镜像发布于 GHCR（`ghcr.io/alotofganlan/mi-health-link`，支持 `linux/amd64` 与 `linux/arm64`，非 root 只读运行）：
+
+```bash
+git clone https://github.com/alotofganlan/mi-health-link.git
+cd mi-health-link
+cp .env.example .env && chmod 600 .env
+# 在 .env 中填入 POSTGRES_ADMIN_PASSWORD 和 POSTGRES_APP_PASSWORD
+
+docker compose up -d postgres
+docker compose run --rm mcp login        # 终端扫码登录小米账号（默认二维码，--password 切回密码）
+docker compose run --rm mcp discover     # 首次发现并同步初始历史数据
+docker compose up -d mcp sync            # 启动 MCP 服务（127.0.0.1:8765）与 15 分钟增量同步
+```
+
+完整容器编排、本机 `stdio` 直连、可选 Keycloak OAuth 与安全加固细节见 [Docker 部署指南](docs/DOCKER.md)。
 
 ## 我应该看哪份文档
 
 | Purpose | Document |
 | --- | --- |
 | 先了解项目能做什么 | 继续阅读本 README |
+| **Docker / Docker Compose 一键部署与扫码登录（推荐）** | [Docker 部署指南](docs/DOCKER.md) |
 | 免 Supabase 自托管（PostgreSQL + stdio / Keycloak OAuth + 迁移核验与回退） | [免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md) |
 | 从全新的 Supabase 和 VPS 开始部署 | [从零部署指南](DEPLOYMENT.md) |
 | 配置手机解锁和位置更新 | [Automate 完整流程](docs/AUTOMATE_FLOW.md) |
@@ -43,10 +67,12 @@ ChatGPT 或本地客户端中的 Mi Health Link 应用
 
 已经完成的主要功能包括：
 
-- 登录小米账号，并在会话过期后自动刷新；
+- 支持**终端二维码扫码登录**（默认）与 `--password` 密码登录小米账号，并在会话过期后由 `passToken` 自动刷新；
+- **云端动态设备能力门控**：通过小米云端设备列表与产品配置（24 小时缓存、零硬编码型号表）自动识别绑定手环/手表的硬件能力，自动跳过设备不支持的硬件专属指标（如 `mc_ecg`、`mc_blood_pressure`、`temperature_*`、`running_ability_index`、`grade_prediction`、`pai` 及睡眠节律指标），同时仍支持显式 `--key` 覆盖；
+- **异常占位值与时钟异常拦截**：归一化层自动拦截 2010 年前手表未校时记录、丢弃无数据全 0 / 越界记录（如全 0 成绩预测/跑力指数、`bpm=0`、全 0 体动/光感），并将未测出的生理子字段 `<= 0`（如穿袜称重的体脂/骨量/代谢、睡眠血氧 `0`/`-1`、皮温 `baseline_c=0`、锻炼 `min_hr=0`/`avg_pace=0` 及负哨兵值）置空，同时完整保留相对皮温温差、减脂目标等合法 0/负数；
 - 把小米返回的数据整理成便于查询和比较的健康指标，并在部分同步与诊断流程中保留原始记录；
 - 定期同步并归一化 **41 项健康指标**（本次新增 **17 项**）：覆盖睡眠、步数、心率、静息心率、血氧、压力、体温、锻炼、体重、饮食、经期、血糖，以及 12 项扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`，以及默认不自动拉取、可按需显式指定同步的 `body_momentum`、`light_sensitivity_value`）和 5 项独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）；
-- 在 ChatGPT 中查询某一天的数据，或比较 7 天、30 天和更长时间的趋势；17 项新增指标均支持 MCP 按需查询/同步/回填，但默认不注入每日晨报快照，以避免重复统计、高密度数据噪音或暴露睡眠日记与医疗详情；其中 `body_momentum`（体动）与 `light_sensitivity_value`（光感）为每分钟一条的睡眠计划底层传感器数据，未开启睡眠计划时多为全 0 占位记录，因此默认不加入自动定时同步，仅在显式指定 `--key` / `sync_now(metric=...)` / `backfill_health_data` 时按需拉取；
+- 在 ChatGPT 中查询某一天的数据，或比较 7 天、30 天和更长时间的趋势；17 项新增指标均支持 MCP 按需查询/同步/回填，但默认不注入每日晨报快照，以避免重复统计、高密度数据噪音或暴露睡眠日记与医疗详情；其中 `body_momentum`（体动）与 `light_sensitivity_value`（光感）为每分钟一条的睡眠计划底层传感器数据，默认不自动拉取，仅在同时满足「开启睡眠计划（`sleep_wake_circle`）+ 绑定设备在小米云端动态下发的 `sleep_rhythm` 支持列表内 + 轻量探测到 `> 0` 真实数据」三重前置条件（或手动显式指定）时才拉取，且入库严格过滤 `<= 0`（0 和负数不写入数据库）；运动扩展指标同样只落库 `> 0` 有效值；
 - 通过 `get_cycle_summary` 与晨报上下文提供经期/排卵周期汇总，支持日历规则基线估计与可选的离线原生皮温算法回放（`algo_curse`）；
 - 通过 `get_daily_reports` 按需向小米云只读拉取 **8 个键、9 类**每日汇总报告（`sleep`、`heart_rate` 含心率区间、`spo2`、`stress`、`steps`、`calories`、`valid_stand`、`intensity`），单次最多查询 **31 天**（含首尾）；不写入数据库、不改变原有原始查询与同步结构，不猜测字段单位，多天查询自动压缩明细数组；
 - 通过 `get_sleep_summary` 提供兼容小米运动健康规则的每日睡眠汇总（睡眠时长、分期占比、睡眠效率、7 天入睡规律性与分项评估标签）：默认优先按需读取小米云端每日睡眠报告获取官方评分、分期、生命体征与评估代码（**无需 APK**），仅在云端评分缺失或不可用时按需回退可选离线原生睡眠评分回放（复用 `MI_HEALTH_MENSTRUAL_APK` 与 `.[menstrual-replay]`）或已存评分，并支持可选小米云同龄用户评分对比；未配置或不可用时自动安全降级；
@@ -62,7 +88,7 @@ ChatGPT 或本地客户端中的 Mi Health Link 应用
 - **仅供健康记录参考**：所有经期、排卵日与易孕期结果（无论来自日历基线还是原生算法回放）均**不用于避孕、医疗诊断或治疗**。
 - **排卵日不代表已确认**：小米 `algo_curse` 数据结构本身不含“已确认 / 回顾 / 预测”区分标志；排卵日早于查询日期（`as_of`）仅表示日期已过去，**不代表已确认排卵**。
 - **周期长度规则与回退**：沿用兼容小米运动健康 3.62.0 的优先级——历史记录满 4 次时由历史经期推算周期/经期长度，不足 4 次时回退云端 `curse` 配置；如果 App 预测开关关闭，输出仅作为本地参考估计。
-- **可选原生回放无默认 APK**：仓库只保留自主实现的离线沙箱回放与缓存校验代码，**不分发任何小米 APK 或原生 `.so` 二进制，也不内置默认 APK 路径**。每日睡眠汇总（`get_sleep_summary`）默认优先使用小米云端每日睡眠报告（**无需 APK**）；未配置 `MI_HEALTH_MENSTRUAL_APK` 或未安装可选依赖 `.[menstrual-replay]` 时，周期汇总自动使用日历基线估计，睡眠汇总在云端缺分时跳过原生评分回放并回退已存评分或 `null`；若需启用原生皮温回放或云端缺分时的原生睡眠评分回退，须由用户自行提供合法获取的兼容版本 APK（内置 SHA-256 校验，仅兼容小米运动健康 3.62.0 对应库）。
+- **默认无需任何 APK**：绝大多数用户（含全部无皮温传感器设备）开箱即可使用全部 41 项健康指标、官方睡眠评分、每日皮温曲线与日历排卵预测，无需提供或配置任何 APK；仅当你通过 `mi-health-link devices` 确认绑定了**支持皮肤温度传感器的手表**（如 Watch S4）且希望排卵预测与小米 App 本地神经网络结果逐日一致时，CLI 才会提示可选配置自备合法 APK 与 `.[menstrual-replay]`（仓库不分发任何 APK 或 `.so` 二进制，详见 [Docker 部署指南](docs/DOCKER.md) 末尾进阶折叠说明）。
 - **可选小米云同龄睡眠对比**：`get_sleep_summary` 仅在获得有效睡眠评分（`1..100`）时，才会按需尝试向小米云发起只读查询以计算同龄用户分位（优先使用可选环境变量 `MI_HEALTH_USER_AGE` / `MI_HEALTH_USER_BIRTHDAY`，否则只读查询个人资料获取年龄，不猜测默认值）；若本地未配置小米凭据、缺少真实年龄、请求超时或接口不可用，自动安全降级为 `unavailable` 且不暴露凭据、年龄、生日或原始报错。
 
 仍在设计或尚未完全支持的内容包括小米日历和训练恢复时间标准化。具体进度见[项目现状](PROJECT_STATUS.md)，本次更新摘要见[变更说明](CHANGELOG.md)。
@@ -215,7 +241,7 @@ Nightscout 在这里是动态血糖仪和本项目之间的数据来源，Supaba
 默认核心安装只需要 `pip install -e .`（不依赖 `unicorn`、`pyelftools` 或 Node.js）：
 
 - **开发与测试依赖**：`.venv/bin/pip install -e ".[dev]"`（`pytest`、`respx`）；
-- **可选原生算法回放依赖**：`.venv/bin/pip install -e ".[menstrual-replay]"`（`unicorn`、`pyelftools`），仅当你需要使用自备合法小米运动健康 APK 进行离线经期皮温回放，或在云端睡眠评分缺失时启用离线原生睡眠评分回退时安装。
+- **进阶可选依赖**（仅限绑定了皮肤温度手表且需要 1:1 复现小米 App 原生皮温排卵模型时使用）：`.venv/bin/pip install -e ".[menstrual-replay]"`（`unicorn`、`pyelftools`）。
 
 ```bash
 python3 -m venv .venv
@@ -228,7 +254,7 @@ python3 -m venv .venv
 PYTHON_DOTENV_DISABLED=1 .venv/bin/pytest -q
 ```
 
-公开仓库的 GitHub Actions 仅包含不读取任何 Secrets 的测试工作流（`.github/workflows/ci.yml`），不包含 VPS 部署、凭据探测或 APK 分析工作流。
+公开仓库的 GitHub Actions 仅包含不读取外部 Secrets 的测试工作流（`.github/workflows/ci.yml`）和多架构 GHCR 镜像构建工作流（`.github/workflows/docker.yml`，仅使用 GitHub 内置 `GITHUB_TOKEN`），不包含 VPS 部署、凭据探测或 APK 分析工作流。
 
 OAuth 授权页的 JavaScript 已经随 Python 包一起发布，普通部署不需要安装 Node.js。只有修改 `web/oauth-consent.js` 时，才需要使用 Node.js 22 重新打包：
 
@@ -271,6 +297,7 @@ gitleaks dir . --redact
 
 ## 相关文档
 
+- [Docker 部署指南](docs/DOCKER.md)：官方多架构镜像、Docker Compose 一键部署、终端扫码登录、本机 `stdio` 与安全加固；
 - [免 Supabase 自托管指南](docs/SELF_HOSTED_POSTGRES_OAUTH.md)：独立 PostgreSQL 建表、本地 `stdio`、Keycloak 自托管远程 OAuth、只读迁移核验与回退步骤；
 - [从零部署指南](DEPLOYMENT.md)：Supabase、VPS、OAuth、ChatGPT 和自动晨报的完整步骤；
 - [项目现状](PROJECT_STATUS.md)：已经完成、部分完成和尚未实现的功能；
