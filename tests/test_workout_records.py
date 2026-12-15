@@ -240,6 +240,57 @@ def test_workout_extended_fields_validate_vo2_max_and_omit_missing_keys():
     assert "hr_zone_durations" not in rows[1]["raw"]
 
 
+def test_workout_extended_fields_filter_xiaomi_negative_sentinels():
+    payload = {
+        "code": 0,
+        "result": {
+            "sport_records": [
+                {
+                    "key": "outdoor_running",
+                    "category": "running",
+                    "sid": "old-watch",
+                    "time": 1700000000,
+                    "watermark": 2001,
+                    "value": (
+                        '{"start_time":1700000000,"end_time":1700000600,"duration":600,'
+                        '"avg_pace":417,"max_pace":-1000,"min_pace":-1000,'
+                        '"avg_speed":-3.6,"max_speed":-3.6,'
+                        '"avg_cadence":-1,"max_cadence":-1,"avg_stride":-1,'
+                        '"rise_height":-1,"fall_height":-1,'
+                        '"avg_altitude":-20000,"max_altitude":-20000,"min_altitude":-154,'
+                        '"train_load_level":-1,"hrm_recover_rate":-1}'
+                    ),
+                }
+            ]
+        },
+    }
+
+    record = extract_workout_records(payload)[0]
+    row = workout_table_rows([record])[0]
+
+    for sentinel_field in (
+        "max_pace",
+        "min_pace",
+        "avg_speed",
+        "max_speed",
+        "avg_cadence",
+        "max_cadence",
+        "avg_stride",
+        "rise_height",
+        "fall_height",
+        "avg_altitude",
+        "max_altitude",
+        "train_load_level",
+        "hrm_recover_rate",
+    ):
+        assert record[sentinel_field] is None
+        assert sentinel_field not in row["raw"]
+
+    # Real below-sea-level altitude (e.g., Turpan Basin -154m) is still preserved
+    assert record["min_altitude"] == -154
+    assert row["raw"]["min_altitude"] == -154
+
+
 def test_workout_table_rows_falls_back_to_legacy_raw_value():
     legacy_record = {
         "source_record_id": "legacy-1",

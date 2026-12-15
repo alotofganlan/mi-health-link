@@ -6,6 +6,29 @@ import math
 from typing import Any
 
 
+_NON_NEGATIVE_WORKOUT_FIELDS: frozenset[str] = frozenset({
+    "max_pace",
+    "min_pace",
+    "avg_speed",
+    "max_speed",
+    "avg_cadence",
+    "max_cadence",
+    "avg_stride",
+    "rise_height",
+    "fall_height",
+    "train_load_level",
+    "hrm_recover_rate",
+})
+
+_ALTITUDE_WORKOUT_FIELDS: frozenset[str] = frozenset({
+    "max_altitude",
+    "min_altitude",
+    "avg_altitude",
+})
+
+# Xiaomi firmware uses -20000 as a "no altitude sensor" sentinel.
+_MIN_VALID_ALTITUDE_METERS = -10000
+
 _EXTENDED_WORKOUT_FIELDS: tuple[str, ...] = (
     "max_pace",
     "min_pace",
@@ -70,6 +93,19 @@ def _optional_number(
     if non_negative and numeric < 0:
         return None
     return numeric
+
+
+def _parse_extended_workout_field(field: str, value: Any) -> int | float | None:
+    if field in _NON_NEGATIVE_WORKOUT_FIELDS:
+        return _optional_number(value, non_negative=True)
+    parsed = _optional_number(value)
+    if (
+        parsed is not None
+        and field in _ALTITUDE_WORKOUT_FIELDS
+        and parsed <= _MIN_VALID_ALTITUDE_METERS
+    ):
+        return None
+    return parsed
 
 
 def _extract_hr_zone_durations(
@@ -142,7 +178,7 @@ def extract_workout_records(payload: Any) -> list[dict[str, Any]]:
             positive_only=True,
         )
         extended = {
-            field: _optional_number(value.get(field, raw.get(field)))
+            field: _parse_extended_workout_field(field, value.get(field, raw.get(field)))
             for field in _EXTENDED_WORKOUT_FIELDS
         }
         hr_zone_durations = _extract_hr_zone_durations(value, raw)
@@ -220,7 +256,7 @@ def workout_table_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raw_field = record.get(field)
             if raw_field is None:
                 raw_field = raw_value.get(field)
-            parsed = _optional_number(raw_field)
+            parsed = _parse_extended_workout_field(field, raw_field)
             if parsed is not None:
                 raw_payload[field] = parsed
 
