@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import getpass
 import hashlib
+import io
 import json
 import secrets
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote, urljoin, urlparse, parse_qsl, urlencode, urlunparse
 
 import httpx
@@ -15,7 +17,11 @@ from .config import XiaomiCredentials
 
 
 ACCOUNT = "https://account.xiaomi.com"
+QR_LOGIN_URL_PATH = "/longPolling/loginUrl"
+QR_CALLBACK_URL = "https://sts.api.io.mi.com/sts"
+QR_DEFAULT_SID = "xiaomiio"
 DEFAULT_SID = "miothealth"
+_ALLOWED_XIAOMI_HOST_SUFFIXES = ("xiaomi.com", "mi.com")
 DEFAULT_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124 Safari/537.36"
@@ -55,6 +61,203 @@ def append_query(url: str, **params: str) -> str:
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
     query.update(params)
     return urlunparse(parts._replace(query=urlencode(query)))
+
+
+def _validate_xiaomi_https_url(url: str) -> str:
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or not any(
+        host == suffix or host.endswith(f".{suffix}")
+        for suffix in _ALLOWED_XIAOMI_HOST_SUFFIXES
+    ):
+        raise XiaomiLoginError(
+            f"Refusing non-Xiaomi login URL returned by upstream: {parsed.scheme}://{host}"
+        )
+    return str(url).strip()
+
+
+def _save_credentials_file(creds: XiaomiCredentials, output: Path) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "user_id": creds.user_id,
+            "c_user_id": creds.c_user_id,
+            "service_token": creds.service_token,
+            "ssecurity": creds.ssecurity,
+            "region": creds.region,
+            "pass_token": creds.pass_token,
+            "device_id": creds.device_id,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    tmp_path = output.with_name(f".{output.name}.tmp.{secrets.token_hex(6)}")
+    tmp_path.write_text(payload, encoding="utf-8")
+    try:
+        tmp_path.chmod(0o600)
+    except OSError:
+        pass
+    tmp_path.replace(output)
+    try:
+        output.chmod(0o600)
+    except OSError:
+        pass
+
+
+def render_terminal_qr(data: str) -> str | None:
+    """Render a compact UTF-8 half-block QR code for terminal display."""
+    if not data:
+        return None
+    try:
+        import segno
+    except ImportError:
+        return None
+    qr = segno.make(data, error="l")
+    buf = io.StringIO()
+    qr.terminal(out=buf, compact=True)
+    return buf.getvalue()
+
+
+def login_qr(
+    *,
+    region: str,
+    output: Path,
+    timeout_seconds: int = 300,
+    poll_interval_seconds: float = 1.0,
+    on_qr: Callable[[dict[str, Any]], None] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> XiaomiCredentials:
+    """Sign in via Xiaomi's official QR code long-polling flow and mint a miothealth session.
+
+    Scan the QR code with the Xiaomi Home / Mi Account app (or open the login URL
+    in a mobile browser signed in to your Xiaomi account). The resulting passToken
+    is immediately exchanged for a fresh miothealth session via STS.
+    """
+    if timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be positive")
+
+    device_id = _random_device_id()
+    cookies = {"sdkVersion": "3.9", "deviceId": device_id}
+
+    with httpx.Client(
+        base_url=ACCOUNT,
+        timeout=30.0,
+        headers={"User-Agent": DEFAULT_UA},
+        cookies=cookies,
+        follow_redirects=False,
+        transport=transport,
+    ) as client:
+        params = {
+            "_qrsize": "480",
+            "qs": f"%3Fsid%3D{QR_DEFAULT_SID}%26_json%3Dtrue",
+            "callback": QR_CALLBACK_URL,
+            "_hasLogo": "false",
+            "sid": QR_DEFAULT_SID,
+            "serviceParam": "",
+            "_locale": "zh_CN",
+            "_dc": str(int(time.time() * 1000)),
+        }
+        try:
+            init_resp = client.get(QR_LOGIN_URL_PATH, params=params)
+            init_resp.raise_for_status()
+            init_data = parse_xiaomi_json(init_resp.text)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise XiaomiLoginError(
+                f"Failed to initialize Xiaomi QR login: {type(exc).__name__}"
+            ) from exc
+
+        if init_data.get("code") not in (None, 0) or "lp" not in init_data:
+            detail = init_data.get("desc") or init_data.get("description") or init_data.get("code")
+            raise XiaomiLoginError(f"Xiaomi QR login unavailable: {detail!r}")
+
+        lp_url = _validate_xiaomi_https_url(str(init_data["lp"]))
+        qr_image_url = (
+            _validate_xiaomi_https_url(str(init_data["qr"]))
+            if init_data.get("qr")
+            else None
+        )
+        login_url = (
+            _validate_xiaomi_https_url(str(init_data["loginUrl"]))
+            if init_data.get("loginUrl")
+            else None
+        )
+        server_timeout = int(init_data.get("timeout") or 300)
+        expires_in = max(10, min(int(timeout_seconds), server_timeout))
+
+        qr_target = login_url or qr_image_url or ""
+        terminal_qr = render_terminal_qr(qr_target)
+        qr_info = {
+            "login_url": login_url,
+            "qr_image_url": qr_image_url,
+            "expires_in": expires_in,
+            "terminal_qr": terminal_qr,
+        }
+        if on_qr is not None:
+            on_qr(qr_info)
+        else:
+            print("Scan the QR code below with Xiaomi Home / Mi Account (or open the URL on your phone):")
+            if terminal_qr:
+                print(terminal_qr, end="")
+            if login_url:
+                print(f"Login URL: {login_url}")
+            elif qr_image_url:
+                print(f"QR Image URL: {qr_image_url}")
+            print(f"Waiting up to {expires_in}s for mobile confirmation...", flush=True)
+
+        deadline = time.monotonic() + expires_in
+        user_id: str | None = None
+        pass_token: str | None = None
+
+        while time.monotonic() < deadline:
+            remaining = max(1.0, deadline - time.monotonic())
+            poll_timeout = min(20.0, remaining)
+            try:
+                poll_resp = client.get(lp_url, timeout=poll_timeout)
+            except httpx.ReadTimeout:
+                continue
+            except httpx.HTTPError:
+                sleep_fn(poll_interval_seconds)
+                continue
+
+            if poll_resp.status_code != 200:
+                sleep_fn(poll_interval_seconds)
+                continue
+            try:
+                body = parse_xiaomi_json(poll_resp.text)
+            except ValueError:
+                sleep_fn(poll_interval_seconds)
+                continue
+
+            if body.get("code") == 0 and body.get("userId"):
+                user_id = str(body["userId"])
+                pass_token = (
+                    body.get("passToken")
+                    or _cookie_value(poll_resp.cookies, "passToken")
+                    or _cookie_value(client.cookies, "passToken")
+                )
+                break
+            sleep_fn(poll_interval_seconds)
+
+        if not user_id:
+            raise XiaomiLoginError(
+                f"Xiaomi QR login timed out after {expires_in}s without confirmation."
+            )
+        if not pass_token:
+            raise XiaomiLoginError(
+                "QR confirmation succeeded, but Xiaomi did not return a passToken. "
+                "Please retry or use 'mi-health-link login --password'."
+            )
+
+    creds = refresh_session_with_pass_token(
+        user_id=user_id,
+        pass_token=str(pass_token),
+        region=region,
+        device_id=device_id,
+        transport=transport,
+    )
+    _save_credentials_file(creds, output)
+    return creds
 
 
 def login_interactive(
@@ -175,26 +378,7 @@ def login_interactive(
             device_id=device_id,
         )
 
-    output.write_text(
-        json.dumps(
-            {
-                "user_id": creds.user_id,
-                "c_user_id": creds.c_user_id,
-                "service_token": creds.service_token,
-                "ssecurity": creds.ssecurity,
-                "region": creds.region,
-                "pass_token": creds.pass_token,
-                "device_id": creds.device_id,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    try:
-        output.chmod(0o600)
-    except OSError:
-        pass
+    _save_credentials_file(creds, output)
     return creds
 
 
@@ -381,23 +565,5 @@ def import_credentials(source: Path, output: Path, region: str = "cn") -> Xiaomi
         pass_token=str(pass_token) if pass_token else None,
         device_id=str(device_id) if device_id else None,
     )
-    output.write_text(
-        json.dumps(
-            {
-                "user_id": creds.user_id,
-                "c_user_id": creds.c_user_id,
-                "service_token": creds.service_token,
-                "ssecurity": creds.ssecurity,
-                "region": creds.region,
-                "pass_token": creds.pass_token,
-                "device_id": creds.device_id,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    try:
-        output.chmod(0o600)
-    except OSError:
-        pass
+    _save_credentials_file(creds, output)
     return creds

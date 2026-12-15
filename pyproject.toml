@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mi-health-link"
 version = "0.6.0"
-description = "Xiaomi Health Cloud auto-discovery and Supabase raw-data sync."
+description = "Self-hosted Xiaomi Health Cloud sync & MCP server (PostgreSQL / Supabase)."
 requires-python = ">=3.11"
 dependencies = [
   "httpx>=0.27,<1",
@@ -15,6 +15,7 @@ dependencies = [
   "uvicorn>=0.52,<0.53",
   "PyJWT[crypto]>=2.13,<3",
   "psycopg[binary]>=3.2,<4",
+  "segno>=1.6,<2",
 ]
 
 [project.scripts]

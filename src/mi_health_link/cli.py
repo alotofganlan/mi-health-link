@@ -9,9 +9,13 @@ import time
 
 import httpx
 
-from .auth import XiaomiLoginError, import_credentials, login_interactive
+from .auth import XiaomiLoginError, import_credentials, login_interactive, login_qr
 from .auto_discovery import AutoDiscoveryRunner, DiscoveryError
 from .config import load_credentials, load_settings
+from .device_capabilities import (
+    evaluate_hardware_capability_exclusions,
+    format_device_capability_guidance,
+)
 from .migrate_postgres import (
     build_parser as build_migrate_parser,
     run as run_migrate_postgres,
@@ -28,21 +32,64 @@ def _store_from_settings(settings):
     return build_sync_store(settings, supabase_cls=DirectSupabaseStore)
 
 
+def _print_post_login_device_guidance(settings, creds) -> None:
+    try:
+        with XiaomiHealthClient(settings, creds) as client:
+            decision = evaluate_hardware_capability_exclusions(client=client)
+    except Exception:
+        return
+    apk_configured = bool((os.getenv("MI_HEALTH_MENSTRUAL_APK") or "").strip())
+    for line in format_device_capability_guidance(decision, apk_configured=apk_configured):
+        print(line)
+
+
 def cmd_login(args: argparse.Namespace) -> int:
     settings = load_settings()
+    region = args.region or settings.region
+    use_password = bool(getattr(args, "password", False) or args.username)
     try:
-        login_interactive(
-            username=args.username,
-            password=None,
-            region=args.region or settings.region,
-            sid=args.sid,
-            output=settings.credentials_file,
-        )
-    except XiaomiLoginError as exc:
+        if use_password:
+            creds = login_interactive(
+                username=args.username,
+                password=None,
+                region=region,
+                sid=args.sid,
+                output=settings.credentials_file,
+            )
+        else:
+            creds = login_qr(
+                region=region,
+                output=settings.credentials_file,
+                timeout_seconds=int(getattr(args, "timeout", 300) or 300),
+            )
+    except (XiaomiLoginError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     print(f"Saved Xiaomi session to {settings.credentials_file}")
     print("Keep this file private; do not upload or paste it into chat.")
+    if not getattr(args, "skip_device_check", False):
+        _print_post_login_device_guidance(settings, creds)
+    return 0
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    creds = load_credentials(settings.credentials_file, settings.region)
+    with XiaomiHealthClient(settings, creds) as client:
+        decision = evaluate_hardware_capability_exclusions(client=client)
+    apk_configured = bool((os.getenv("MI_HEALTH_MENSTRUAL_APK") or "").strip())
+    payload = {
+        "status": decision.reason,
+        "bound_models": list(decision.bound_models),
+        "active_features": sorted(decision.active_features),
+        "excluded_hardware_metrics": sorted(decision.excluded_keys),
+        "supports_skin_temperature": "temperature" in decision.active_features,
+        "native_temperature_ovulation_apk_optional": (
+            "temperature" in decision.active_features and not apk_configured
+        ),
+        "native_temperature_ovulation_apk_configured": apk_configured,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -310,11 +357,41 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mi-health-link")
     sub = p.add_subparsers(dest="command", required=True)
 
-    s = sub.add_parser("login")
-    s.add_argument("--username")
+    s = sub.add_parser(
+        "login",
+        help="Sign in to Xiaomi Account (QR code by default; --password for password login).",
+    )
+    s.add_argument("--username", help="Use password login with this Xiaomi email/phone.")
+    s.add_argument(
+        "--password",
+        action="store_true",
+        help="Use interactive email/phone + password login instead of QR scan.",
+    )
+    s.add_argument(
+        "--qr",
+        action="store_true",
+        help="Use QR code login (default when neither --password nor --username is given).",
+    )
+    s.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="Maximum seconds to wait for QR scan confirmation (default: 300).",
+    )
     s.add_argument("--region")
     s.add_argument("--sid", default="miothealth")
+    s.add_argument(
+        "--skip-device-check",
+        action="store_true",
+        help="Skip post-login wearable capability detection.",
+    )
     s.set_defaults(func=cmd_login)
+
+    s = sub.add_parser(
+        "devices",
+        help="Inspect bound Xiaomi wearables and dynamically detected hardware capabilities.",
+    )
+    s.set_defaults(func=cmd_devices)
 
     s = sub.add_parser("import-auth")
     s.add_argument("--source", required=True)
