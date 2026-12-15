@@ -31,10 +31,13 @@ CYCLE_REFRESH_TEMPERATURE_KEYS = frozenset({
 def _should_run_cycle_refresh(
     selected_keys: set[str] | None,
     apk_path: str | None,
+    capability_exclusions: tuple[str, ...] | frozenset[str] = (),
 ) -> bool:
     if not (apk_path or "").strip():
         return False
     if selected_keys is None:
+        if "temperature_characteristic" in capability_exclusions:
+            return False
         return True
     return bool(selected_keys & CYCLE_REFRESH_TEMPERATURE_KEYS)
 
@@ -109,6 +112,7 @@ def run(args: argparse.Namespace) -> int:
             if _should_run_cycle_refresh(
                 requested,
                 os.getenv("MI_HEALTH_MENSTRUAL_APK"),
+                getattr(sync_result, "capability_exclusions", ()),
             ):
                 try:
                     reader = build_health_reader(
@@ -168,6 +172,12 @@ def run(args: argparse.Namespace) -> int:
         summary_payload["health_errors"] = dict(health_errors)
     if special_errors:
         summary_payload["special_errors"] = dict(special_errors)
+    capability_exclusions = getattr(sync_result, "capability_exclusions", ())
+    if capability_exclusions:
+        summary_payload["capability_exclusions"] = list(capability_exclusions)
+    sleep_rhythm_sensors = getattr(sync_result, "sleep_rhythm_sensors", None)
+    if sleep_rhythm_sensors is not None:
+        summary_payload["sleep_rhythm_sensors"] = sleep_rhythm_sensors
     print(json.dumps(summary_payload, ensure_ascii=False))
     return 0
 

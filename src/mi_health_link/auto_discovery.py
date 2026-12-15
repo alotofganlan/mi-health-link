@@ -166,17 +166,20 @@ class AutoDiscoveryRunner:
     def _prepare_requested_keys(
         self,
         selected_keys: Iterable[str] | None,
+        *,
+        excluded_keys: Iterable[str] | None = None,
     ) -> tuple[set[str], set[str], list[str]]:
         special_keys = _special_health_keys()
+        excluded = {str(key) for key in (excluded_keys or ()) if str(key)}
         known = self.store.load_discovered_keys() - special_keys
         observed = self.store.load_observed_keys() - special_keys
-        bootstrap_keys = sorted((observed - OPT_IN_SYNC_KEYS) - known)
+        bootstrap_keys = sorted((observed - OPT_IN_SYNC_KEYS - excluded) - known)
         for key in bootstrap_keys:
             self.store.remember_discovered_key(key)
 
         active_keys = set(known) | set(observed)
         if selected_keys is None:
-            requested_keys = active_keys - OPT_IN_SYNC_KEYS
+            requested_keys = active_keys - OPT_IN_SYNC_KEYS - excluded
             if not requested_keys:
                 raise DiscoveryError(
                     "No Xiaomi-observed fitness keys are available. "
@@ -316,6 +319,7 @@ class AutoDiscoveryRunner:
         recent_window_seconds: int = 24 * 60 * 60,
         latest_limit: int = 30,
         on_checked_range: Callable[[str, int, int], None] | None = None,
+        excluded_keys: Iterable[str] | None = None,
     ) -> AutoDiscoveryResult:
         """Refresh recent data without consuming historical backfill checkpoints."""
         if recent_window_seconds <= 0:
@@ -324,7 +328,8 @@ class AutoDiscoveryRunner:
         isolate = selected_keys is None
         errors: dict[str, str] = {}
         active_keys, requested_keys, bootstrap_keys = self._prepare_requested_keys(
-            selected_keys
+            selected_keys,
+            excluded_keys=excluded_keys,
         )
         returned_keys = self._sync_latest_keys(
             requested_keys,
