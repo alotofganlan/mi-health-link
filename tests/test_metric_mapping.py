@@ -71,3 +71,116 @@ def test_temperature_characteristic_keeps_current_time_only_payload_uninterprete
         "measurement_time": 1234567890,
         "unmapped": {},
     }
+
+
+def test_weight_mapping_nulls_zero_bia_subfields_while_keeping_control_goals_and_shape():
+    mapped = map_health_value(
+        "weight",
+        {
+            "weight": 51.8,
+            "bmi": 19.6,
+            "body_fat_rate": 0,
+            "muscle_rate": 0,
+            "bone_mass": 0,
+            "water_rate": 0,
+            "protein_rate": 0,
+            "visceral_fat": 0,
+            "basal_metabolism": 0,
+            "body_age": 0,
+            "body_score": 0,
+            "whr": 0,
+            "bpm": 0,
+            "somatotype": 0,
+            "weight_control": 0,
+            "fat_control": -2.4,
+            "muscle_control": 0,
+            "score_standard_type": 0,
+        },
+    )
+    assert mapped["weight_kg"] == 51.8
+    assert mapped["bmi"] == 19.6
+    for field in (
+        "body_fat_percent",
+        "muscle_percent",
+        "bone_mass_kg",
+        "body_water_percent",
+        "protein_percent",
+        "visceral_fat_level",
+        "basal_metabolic_rate_kcal",
+        "body_age",
+        "body_score",
+        "waist_to_hip_ratio",
+        "heart_rate_bpm",
+    ):
+        assert mapped[field] is None, f"{field} should be None when 0"
+
+    assert mapped["body_shape_code"] == 0
+    assert mapped["body_shape"] == "healthy"
+    assert mapped["weight_control_kg"] == 0
+    assert mapped["fat_control_kg"] == -2.4
+    assert mapped["muscle_control_kg"] == 0
+    assert mapped["score_standard_type"] == 0
+
+
+def test_sleep_and_temperature_mapping_null_invalid_placeholders_and_keep_valid_zeros():
+    sleep = map_health_value(
+        "sleep",
+        {
+            "duration": 420,
+            "sleep_awake_duration": 0,
+            "awake_count": 0,
+            "snoring_duration": 0,
+            "avg_hr": 66,
+            "min_hr": 0,
+            "max_hr": 300,
+            "avg_spo2": 0,
+            "min_spo2": -1,
+            "max_spo2": -1,
+            "avg_hrv": 0,
+            "sleep_score": 0,
+            "avg_breath": 0,
+        },
+    )
+    assert sleep["avg_sleep_heart_rate_bpm"] == 66
+    assert sleep["min_sleep_heart_rate_bpm"] is None
+    assert sleep["max_sleep_heart_rate_bpm"] is None
+    assert sleep["avg_sleep_spo2_percent"] is None
+    assert sleep["min_sleep_spo2_percent"] is None
+    assert sleep["max_sleep_spo2_percent"] is None
+    assert sleep["avg_sleep_hrv_ms"] is None
+    assert sleep["sleep_score"] is None
+    assert sleep["breathing_rate_per_min"] is None
+    assert sleep["awake_seconds"] == 0
+    assert sleep["awake_count"] == 0
+    assert sleep["snoring_seconds"] == 0
+
+    trend = map_health_value(
+        "temperature_trend",
+        {
+            "time": 1_791_772_323,
+            "status": 0,
+            "base_line": 0.0,
+            "base_temp": 35.1875,
+            "diff_temp": -0.74,
+        },
+    )
+    assert trend["baseline_c"] is None
+    assert trend["base_temperature_c"] == 35.1875
+    assert trend["temperature_delta_c"] == -0.74
+    assert trend["status_code"] == 0
+    assert trend["status"] == "normal"
+
+    trend_zero_delta = map_health_value(
+        "temperature_trend",
+        {"time": 1_791_772_323, "status": 1, "base_line": 0.0, "base_temp": 0.0, "diff_temp": 0.0},
+    )
+    assert trend_zero_delta["baseline_c"] is None
+    assert trend_zero_delta["base_temperature_c"] is None
+    assert trend_zero_delta["temperature_delta_c"] == 0.0
+
+    single_temp = map_health_value(
+        "single_temperature",
+        {"time": 1_791_772_323, "skin_temperature": 0.0, "body_temperature": -1},
+    )
+    assert single_temp["skin_temperature_c"] is None
+    assert single_temp["body_temperature_c"] is None

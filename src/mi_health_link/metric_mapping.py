@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -15,6 +16,115 @@ def _mapped(value: dict[str, Any], fields: dict[str, tuple[str, ...]]) -> dict[s
     consumed = {alias for aliases in fields.values() for alias in aliases}
     out["unmapped"] = {k: v for k, v in value.items() if k not in consumed}
     return out
+
+
+def _sanitize_bounded_number(
+    value: Any,
+    *,
+    min_exclusive: float = 0.0,
+    max_inclusive: float | None = None,
+) -> Any:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
+        if value <= min_exclusive:
+            return None
+        if max_inclusive is not None and value > max_inclusive:
+            return None
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = float(stripped)
+        except ValueError:
+            return value
+        if not math.isfinite(parsed) or parsed <= min_exclusive:
+            return None
+        if max_inclusive is not None and parsed > max_inclusive:
+            return None
+        return value
+    return value
+
+
+def _sanitize_fields(
+    mapped: dict[str, Any],
+    fields: tuple[str, ...],
+    *,
+    min_exclusive: float = 0.0,
+    max_inclusive: float | None = None,
+) -> None:
+    for field in fields:
+        if field in mapped and mapped[field] is not None:
+            mapped[field] = _sanitize_bounded_number(
+                mapped[field],
+                min_exclusive=min_exclusive,
+                max_inclusive=max_inclusive,
+            )
+
+
+# Strictly positive physiological body-composition subfields; Xiaomi fills 0
+# when weighing without BIA contact (e.g., wearing socks). Deliberately excludes
+# valid 0/negative fields: weight_control_kg, fat_control_kg, muscle_control_kg,
+# body_shape_code, measurement_time, score_standard_type.
+_POSITIVE_WEIGHT_FIELDS: tuple[str, ...] = (
+    "weight_kg",
+    "bmi",
+    "body_fat_percent",
+    "fat_mass_kg",
+    "fat_free_mass_kg",
+    "muscle_mass_kg",
+    "muscle_percent",
+    "skeletal_muscle_mass_kg",
+    "skeletal_muscle_percent",
+    "body_water_percent",
+    "body_water_mass_kg",
+    "protein_percent",
+    "protein_mass_kg",
+    "visceral_fat_level",
+    "bone_mass_kg",
+    "bone_percent",
+    "basal_metabolic_rate_kcal",
+    "body_age",
+    "body_score",
+    "standard_weight_kg",
+    "standard_weight_v2_kg",
+    "waist_to_hip_ratio",
+    "left_arm_fat_percent",
+    "right_arm_fat_percent",
+    "left_leg_fat_percent",
+    "right_leg_fat_percent",
+    "trunk_fat_percent",
+    "left_arm_muscle_kg",
+    "right_arm_muscle_kg",
+    "left_leg_muscle_kg",
+    "right_leg_muscle_kg",
+    "trunk_muscle_kg",
+)
+
+_SLEEP_HR_FIELDS: tuple[str, ...] = (
+    "avg_sleep_heart_rate_bpm",
+    "min_sleep_heart_rate_bpm",
+    "max_sleep_heart_rate_bpm",
+)
+_SLEEP_SPO2_FIELDS: tuple[str, ...] = (
+    "avg_sleep_spo2_percent",
+    "min_sleep_spo2_percent",
+    "max_sleep_spo2_percent",
+)
+_SLEEP_POSITIVE_FIELDS: tuple[str, ...] = (
+    "avg_sleep_hrv_ms",
+    "min_sleep_hrv_ms",
+    "max_sleep_hrv_ms",
+    "median_sleep_hrv_ms",
+    "breathing_rate_per_min",
+    "breathing_score",
+    "sleep_score",
+    "sleep_efficiency_percent",
+)
 
 
 SLEEP_STATE_NAMES: dict[int, str] = {2: "deep", 3: "light", 4: "rem", 5: "awake"}
@@ -152,15 +262,23 @@ def map_health_value(key: str, value: Any) -> Any:
     if not isinstance(value, dict): return value
     if key == "weight":
         mapped = _mapped(value, WEIGHT_FIELDS)
+        _sanitize_fields(mapped, _POSITIVE_WEIGHT_FIELDS)
+        _sanitize_fields(mapped, ("heart_rate_bpm",), max_inclusive=250.0)
         code = mapped.get("body_shape_code")
-        mapped["body_shape"] = BODY_SHAPE_NAMES.get(code) if isinstance(code, int) else None
+        mapped["body_shape"] = BODY_SHAPE_NAMES.get(code) if isinstance(code, int) and not isinstance(code, bool) else None
         return mapped
     if key == "sleep":
-        mapped = _mapped(value, SLEEP_FIELDS); mapped["segments"] = _normalize_sleep_segments(mapped.get("segments")); return mapped
+        mapped = _mapped(value, SLEEP_FIELDS)
+        _sanitize_fields(mapped, _SLEEP_HR_FIELDS, max_inclusive=250.0)
+        _sanitize_fields(mapped, _SLEEP_SPO2_FIELDS, max_inclusive=100.0)
+        _sanitize_fields(mapped, _SLEEP_POSITIVE_FIELDS)
+        mapped["segments"] = _normalize_sleep_segments(mapped.get("segments"))
+        return mapped
     if key == "menstruation":
         mapped = _mapped(value, MENSTRUATION_FIELDS); code = mapped.get("status_code"); mapped["boundary_type"] = MENSTRUATION_BOUNDARY_NAMES.get(code) if isinstance(code, int) else None; return mapped
     if key == "temperature_trend":
         mapped = _mapped(value, TEMPERATURE_TREND_FIELDS)
+        _sanitize_fields(mapped, ("baseline_c", "base_temperature_c"))
         code = mapped.get("status_code")
         mapped["status"] = TEMPERATURE_TREND_STATUS_NAMES.get(code) if isinstance(code, int) and not isinstance(code, bool) else None
         return mapped
@@ -170,6 +288,7 @@ def map_health_value(key: str, value: Any) -> Any:
             mapped["body_temperature_c"] = value["body_temperature"]
             if isinstance(mapped.get("unmapped"), dict):
                 mapped["unmapped"].pop("body_temperature", None)
+        _sanitize_fields(mapped, ("skin_temperature_c", "body_temperature_c"))
         return mapped
     if key == "temperature_characteristic":
         return _mapped(value, TEMPERATURE_CHARACTERISTIC_FIELDS)
