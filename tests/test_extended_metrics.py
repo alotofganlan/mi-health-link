@@ -54,9 +54,13 @@ def test_all_17_extended_keys_registered_in_generic_store_and_mcp() -> None:
         assert key in SUPPORTED_METRICS
 
 
-def test_only_12_normal_keys_added_to_verified_bootstrap_keys() -> None:
+def test_only_default_normal_keys_added_to_verified_bootstrap_keys() -> None:
+    opt_in_keys = {"body_momentum", "light_sensitivity_value"}
     for key in TWELVE_NORMAL_KEYS:
-        assert key in VERIFIED_BOOTSTRAP_KEYS
+        if key in opt_in_keys:
+            assert key not in VERIFIED_BOOTSTRAP_KEYS
+        else:
+            assert key in VERIFIED_BOOTSTRAP_KEYS
     for key in FIVE_SPECIAL_KEYS:
         assert key not in VERIFIED_BOOTSTRAP_KEYS
     assert "blood_sugar" not in VERIFIED_BOOTSTRAP_KEYS

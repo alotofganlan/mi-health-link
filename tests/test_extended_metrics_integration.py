@@ -97,8 +97,10 @@ def test_all_17_extended_metrics_are_registered_in_sources_and_mcp_sets() -> Non
     assert SPECIAL_KEYS == EXPECTED_SPECIAL_5
     assert len(GENERIC_NORMALIZED_KEYS) == 31
     assert EXPECTED_ALL_17.issubset(GENERIC_NORMALIZED_KEYS)
-    assert len(VERIFIED_BOOTSTRAP_KEYS) == 34
-    assert EXPECTED_ORDINARY_12.issubset(VERIFIED_BOOTSTRAP_KEYS)
+    assert len(VERIFIED_BOOTSTRAP_KEYS) == 32
+    opt_in_keys = frozenset({"body_momentum", "light_sensitivity_value"})
+    assert (EXPECTED_ORDINARY_12 - opt_in_keys).issubset(VERIFIED_BOOTSTRAP_KEYS)
+    assert VERIFIED_BOOTSTRAP_KEYS.isdisjoint(opt_in_keys)
     assert VERIFIED_BOOTSTRAP_KEYS.isdisjoint(SPECIAL_KEYS)
     assert len(METRIC_SOURCES) == 41
     assert len(XIAOMI_SYNC_METRICS) == 40

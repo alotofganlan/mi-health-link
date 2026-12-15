@@ -39,9 +39,7 @@ def test_fresh_direct_sync_bootstraps_verified_keys_without_reading_raw():
         "high_heart_rate",
         "low_heart_rate",
         "dynamic",
-        "body_momentum",
         "watch_daytime_sleep",
-        "light_sensitivity_value",
         "single_heart_rate",
         "single_spo2",
         "single_stress",
@@ -50,6 +48,8 @@ def test_fresh_direct_sync_bootstraps_verified_keys_without_reading_raw():
         "min_heart_rate",
     ):
         assert normal_key in keys
+    for opt_in_key in ("body_momentum", "light_sensitivity_value"):
+        assert opt_in_key not in keys
     for special_key in (
         "sleep_animal",
         "sleep_diary",
@@ -58,7 +58,7 @@ def test_fresh_direct_sync_bootstraps_verified_keys_without_reading_raw():
         "mc_blood_pressure",
     ):
         assert special_key not in keys
-    assert len(keys) == 34
+    assert len(keys) == 32
 
 
 def test_first_state_write_patches_then_inserts_without_raw_write():

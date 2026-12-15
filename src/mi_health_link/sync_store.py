@@ -8,16 +8,17 @@ import httpx
 from .supabase_store import SupabaseStore, stable_source_record_id
 
 
+# High-density sleep-plan sensors (`body_momentum`, `light_sensitivity_value`)
+# are intentionally excluded from default bootstrap sync and remain available
+# via explicit opt-in (`--key`, `sync_now(metric=...)`, `backfill_health_data`).
 VERIFIED_BOOTSTRAP_KEYS = frozenset({
     "abnormal_heart_beat",
-    "body_momentum",
     "calories",
     "dynamic",
     "grade_prediction",
     "heart_rate",
     "high_heart_rate",
     "intensity",
-    "light_sensitivity_value",
     "low_heart_rate",
     "max_heart_rate",
     "menstrual_symptoms",

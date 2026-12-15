@@ -7,6 +7,7 @@ from mi_health_link.auto_discovery import (
     DiscoveryError,
     HIGH_DENSITY_WINDOW_KEYS,
     HIGH_DENSITY_WINDOW_SECONDS,
+    OPT_IN_SYNC_KEYS,
     XiaomiAuthExpiredError,
     extract_latest_keys,
 )
@@ -400,14 +401,14 @@ def test_high_density_keys_slice_by_at_most_2_days_across_all_entrypoints(key):
     })
     end_time = 2_000_000_000
 
-    # 1. run() -> _backfill_key (30-day initial policy)
+    # 1. Explicit run() -> _backfill_key (30-day initial policy)
     store_run = FakeStore(known={key}, observed={key})
     client_run = _OkHistoryClient()
     AutoDiscoveryRunner(
         client=client_run,
         store=store_run,
         now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
-    ).run(backfill_start_time=0)
+    ).run(backfill_start_time=0, selected_keys=(key,))
     run_windows = [
         (payload["start_time"], payload["end_time"])
         for path, payload in client_run.calls
@@ -532,7 +533,7 @@ def test_has_more_without_next_key_raises_and_never_marks_coverage(bad_result):
             client=FakeClient([ok_latest, truncated]),
             store=store_run,
             now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
-        ).run(backfill_start_time=0)
+        ).run(backfill_start_time=0, selected_keys=("body_momentum",))
     assert "body_momentum" not in store_run.progress
     assert "body_momentum" not in store_run.backfilled
 
@@ -573,15 +574,15 @@ def test_unscoped_sync_recent_isolates_has_more_without_next_key_and_skips_cover
         def encrypted_post(self, path, payload):
             if path.endswith("get_latest_fitness_data"):
                 return xr({"code": 0, "result": {"data_list": []}})
-            if payload["key"] == "body_momentum":
+            if payload["key"] == "steps":
                 return xr({"code": 0, "result": {"data_list": [], "has_more": True, "next_key": ""}})
             return xr({"code": 0, "result": {"data_list": [], "has_more": False}})
 
     res = AutoDiscoveryRunner(
         client=PartialTruncatedClient(),
         store=FakeStore(
-            known={"body_momentum", "heart_rate"},
-            observed={"body_momentum", "heart_rate"},
+            known={"steps", "heart_rate"},
+            observed={"steps", "heart_rate"},
         ),
         now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
     ).sync_recent(
@@ -589,10 +590,81 @@ def test_unscoped_sync_recent_isolates_has_more_without_next_key_and_skips_cover
         on_checked_range=lambda *args: checked.append(args),
     )
 
-    assert "body_momentum" in res.errors
-    assert "has_more=true without next_key" in res.errors["body_momentum"]
+    assert "steps" in res.errors
+    assert "has_more=true without next_key" in res.errors["steps"]
     assert "heart_rate" not in res.errors
     assert [key for key, _, _ in checked] == ["heart_rate"]
+
+
+def test_opt_in_high_density_keys_excluded_from_default_sync_but_allowed_explicitly():
+    assert OPT_IN_SYNC_KEYS == frozenset({"body_momentum", "light_sensitivity_value"})
+    end_time = 2_000_000_000
+
+    # 1. Unscoped run() and sync_recent() skip opt-in keys even if previously discovered
+    for mode in ("run", "sync_recent"):
+        client = _OkHistoryClient()
+        store = FakeStore(
+            known={"heart_rate", "body_momentum", "light_sensitivity_value"},
+            observed={"heart_rate", "body_momentum", "light_sensitivity_value"},
+        )
+        runner = AutoDiscoveryRunner(
+            client=client,
+            store=store,
+            now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+        )
+        res = (
+            runner.run(backfill_start_time=end_time - 3600)
+            if mode == "run"
+            else runner.sync_recent(recent_window_seconds=3600)
+        )
+        requested = set()
+        for _, payload in client.calls:
+            if "params" in payload:
+                requested.update(item["key"] for item in payload["params"])
+            if "key" in payload:
+                requested.add(payload["key"])
+        assert requested == {"heart_rate"}
+        assert set(res.discovered_keys) == {"heart_rate"}
+        assert store.discovered == []
+
+    # 1b. Unscoped sync_recent does not bootstrap opt-in keys from observed set
+    store_boot = FakeStore(
+        known={"heart_rate"},
+        observed={"heart_rate", "body_momentum", "light_sensitivity_value"},
+    )
+    AutoDiscoveryRunner(
+        client=_OkHistoryClient(),
+        store=store_boot,
+        now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+    ).sync_recent(recent_window_seconds=3600)
+    assert store_boot.discovered == []
+
+    # 2. Explicit opt-in sync works even when the store has never observed opt-in keys
+    for key in sorted(OPT_IN_SYNC_KEYS):
+        client = _OkHistoryClient()
+        store = FakeStore(known={"heart_rate"}, observed={"heart_rate"})
+        checked = []
+        AutoDiscoveryRunner(
+            client=client,
+            store=store,
+            now=lambda: datetime.fromtimestamp(end_time, tz=timezone.utc),
+        ).sync_recent(
+            selected_keys=(key,),
+            recent_window_seconds=3600,
+            on_checked_range=lambda *args: checked.append(args),
+        )
+        assert checked == [(key, end_time - 3600, end_time)]
+
+        range_client = _OkHistoryClient()
+        AutoDiscoveryRunner(
+            client=range_client,
+            store=FakeStore(known={"heart_rate"}, observed={"heart_rate"}),
+        ).sync_range(
+            selected_keys=(key,),
+            start_time=end_time - 3600,
+            end_time=end_time,
+        )
+        assert [p["key"] for _, p in range_client.calls] == [key]
 
 
 def test_max_history_pages_limit_is_preserved_within_2_day_slice():

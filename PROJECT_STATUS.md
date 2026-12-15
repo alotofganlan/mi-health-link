@@ -40,7 +40,7 @@ mi-health-link 从小米运动健康云端读取个人健康数据，将已验�
 - 体重和部分身体成分；
 - 锻炼记录、训练负荷、活力值、PAI 和跑步能力相关记录；
 - 经期边界、经期症状、原生皮温算法回放（`algo_curse`）与基础周期预测；
-- 扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`、`body_momentum`、`light_sensitivity_value`）；
+- 扩展心率/单点/睡眠与动态指标（`high_heart_rate`、`low_heart_rate`、`max_heart_rate`、`min_heart_rate`、`single_heart_rate`、`single_spo2`、`single_stress`、`watch_night_sleep`、`watch_daytime_sleep`、`dynamic`，以及默认不自动拉取、支持按需显式同步的睡眠计划高频传感器指标 `body_momentum`、`light_sensitivity_value`）；
 - 独立端点睡眠画像、睡眠日记、节律与医疗记录（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`），同时支持自动增量同步及 MCP 按需查询/同步/回填，不注入每日晨报快照以避免重复统计或泄露日记与医疗详情；
 - 饮食、餐次与食物明细；
 - 单点血糖、Nightscout 数据和实验性的连续血糖镜像。

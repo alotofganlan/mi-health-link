@@ -18,6 +18,10 @@ HIGH_DENSITY_WINDOW_KEYS = frozenset({
     "body_momentum",
     "light_sensitivity_value",
 })
+# Ultra-dense minute-level sleep-plan sensors that Xiaomi watches upload mostly
+# as zero placeholders outside active sleep plans; excluded from default sync
+# and fetched only when explicitly requested.
+OPT_IN_SYNC_KEYS = HIGH_DENSITY_WINDOW_KEYS
 
 
 def _special_health_keys() -> frozenset[str]:
@@ -166,19 +170,19 @@ class AutoDiscoveryRunner:
         special_keys = _special_health_keys()
         known = self.store.load_discovered_keys() - special_keys
         observed = self.store.load_observed_keys() - special_keys
-        bootstrap_keys = sorted(observed - known)
+        bootstrap_keys = sorted((observed - OPT_IN_SYNC_KEYS) - known)
         for key in bootstrap_keys:
             self.store.remember_discovered_key(key)
 
         active_keys = set(known) | set(observed)
-        if not active_keys:
-            raise DiscoveryError(
-                "No Xiaomi-observed fitness keys are available. "
-                "Import or probe a real Xiaomi response before discovery."
-            )
-
         if selected_keys is None:
-            requested_keys = set(active_keys)
+            requested_keys = active_keys - OPT_IN_SYNC_KEYS
+            if not requested_keys:
+                raise DiscoveryError(
+                    "No Xiaomi-observed fitness keys are available. "
+                    "Import or probe a real Xiaomi response before discovery."
+                )
+            active_keys = set(requested_keys)
         else:
             requested_keys = {str(key) for key in selected_keys if str(key)}
             forbidden = requested_keys & special_keys
@@ -187,7 +191,8 @@ class AutoDiscoveryRunner:
                     "Special endpoint keys must not use generic fitness endpoints: "
                     + ", ".join(sorted(forbidden))
                 )
-            unknown = requested_keys - active_keys
+            allowed_keys = active_keys | OPT_IN_SYNC_KEYS
+            unknown = requested_keys - allowed_keys
             if unknown:
                 raise DiscoveryError(
                     "Requested Xiaomi keys have not been discovered: "
@@ -195,6 +200,7 @@ class AutoDiscoveryRunner:
                 )
             if not requested_keys:
                 raise DiscoveryError("No Xiaomi keys were selected for synchronization")
+            active_keys = active_keys | (requested_keys & OPT_IN_SYNC_KEYS)
 
         return active_keys, requested_keys, bootstrap_keys
 
@@ -269,14 +275,23 @@ class AutoDiscoveryRunner:
             latest_limit=latest_limit,
         )
 
-        extra_keys = returned_keys - active_keys
+        extra_pool = (
+            returned_keys - OPT_IN_SYNC_KEYS
+            if selected_keys is None
+            else returned_keys
+        )
+        extra_keys = extra_pool - active_keys
         for key in sorted(extra_keys):
             self.store.remember_discovered_key(key)
-        active_keys |= returned_keys
+        active_keys |= extra_pool
         new_keys = sorted(set(bootstrap_keys) | extra_keys)
 
         end_time = int(self.now().timestamp())
-        sync_keys = sorted(active_keys if selected_keys is None else requested_keys)
+        sync_keys = sorted(
+            (active_keys - OPT_IN_SYNC_KEYS)
+            if selected_keys is None
+            else requested_keys
+        )
         for index, key in enumerate(sync_keys, start=1):
             self._emit(f"[history {index}/{len(sync_keys)}] starting {key}")
             try:
@@ -319,10 +334,15 @@ class AutoDiscoveryRunner:
             errors=errors,
         )
 
-        extra_keys = returned_keys - active_keys
+        extra_pool = (
+            returned_keys - OPT_IN_SYNC_KEYS
+            if selected_keys is None
+            else returned_keys
+        )
+        extra_keys = extra_pool - active_keys
         for key in sorted(extra_keys):
             self.store.remember_discovered_key(key)
-        active_keys |= returned_keys
+        active_keys |= extra_pool
         new_keys = sorted(set(bootstrap_keys) | extra_keys)
 
         end_time = int(self.now().timestamp())
