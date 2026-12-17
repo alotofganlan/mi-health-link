@@ -8,7 +8,7 @@
     "build:oauth": "node web/build-oauth.mjs"
   },
   "devDependencies": {
-    "@supabase/supabase-js": "2.112.3",
+    "@supabase/supabase-js": "2.120.0",
     "esbuild": "0.28.2"
   }
 }
