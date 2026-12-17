@@ -289,7 +289,7 @@ jobs:
           '
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ${{ needs.prepare.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
@@ -396,7 +396,7 @@ jobs:
 
       - name: Attest mi-health-link-update.json provenance
         if: needs.prepare.outputs.is_stable == 'true'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/release/mi-health-link-update.json
 
