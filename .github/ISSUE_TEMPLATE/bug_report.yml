@@ -1,0 +1,78 @@
+name: Bug 报告 / Bug Report
+description: 报告功能异常、同步失败、容器运行错误或文档不准确之处（请勿粘贴任何密钥或真实个人数据）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请务必**脱敏**：切勿粘贴 `.env`、`xiaomi-credentials.json`、Cookie、`passToken`、`ssecurity`、数据库密码、OAuth Token、真实经纬度或个人健康记录。
+        如果涉及安全或隐私漏洞，请关闭本页面并改用仓库的 **Security → Advisories → Report a vulnerability** 私密报告。
+
+  - type: dropdown
+    id: deployment_mode
+    attributes:
+      label: 部署模式 / Deployment Mode
+      description: 请选择最符合你当前环境的部署方式
+      options:
+        - 本地自托管 PostgreSQL + stdio（Docker 或 venv）
+        - 远程自托管 PostgreSQL + Keycloak OAuth 2.1（Docker Compose）
+        - 外部 / 远程自托管 PostgreSQL（独立连接）
+        - 传统 Supabase 兼容路径（VPS / Docker）
+        - 本地开发 / 测试环境
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 代码版本或镜像标签 / Version or Image Tag
+      description: 例如 `git rev-parse --short HEAD` 输出或使用的镜像标签
+      placeholder: "例如 main@6647dda 或本地构建"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境 / Environment
+      description: 操作系统、Docker / Python / PostgreSQL 版本、小米账号区域（cn/sg/us/de/ru/i2）与客户端类型（勿填真实设备 SID/UID）
+      placeholder: "例如 Ubuntu 24.04 / Docker 27 / PostgreSQL 16 / region=cn / Claude Desktop"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 清晰描述发生了什么，以及你的预期行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      description: 尽量给出可复现的命令与操作步骤（如 `mi-health-link devices`、`discover` 等）
+      placeholder: |
+        1. 执行 ...
+        2. 观察到 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志与配置状态 / Redacted Logs & show-config
+      description: 建议附上 `mi-health-link show-config` 输出与关键报错片段（已移除域名、IP、令牌和个人数据）
+      render: text
+
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: 隐私与安全确认 / Privacy & Security Checklist
+      options:
+        - label: 我已确认以上内容不包含 `.env`、小米 Cookie/`passToken`/`ssecurity`、数据库密码、OAuth/Slack/Nightscout 令牌或真实个人健康/位置数据。
+          required: true
+        - label: 我已确认这不是需要私密披露的安全漏洞（安全漏洞请提交 GitHub Security Advisory）。
+          required: true

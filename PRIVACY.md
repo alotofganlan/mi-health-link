@@ -1,139 +1,143 @@
 # 隐私与安全说明
 
-> 本文描述当前代码的隐私边界和公开前注意事项，不构成安全保证。
+> 本文描述当前代码的隐私边界、数据流向与自托管部署注意事项，不构成绝对安全保证。如发现安全漏洞，请按 [SECURITY.md](SECURITY.md) 私密披露，切勿在公开 Issue 中粘贴敏感信息。
 
-## 推荐部署模型
+## 推荐部署模型（单用户自托管 PostgreSQL 优先）
 
-本项目只推荐单用户自托管：
+本项目按**单用户自托管**设计，首选自托管 PostgreSQL 16+（本地 `stdio` 或 VPS 远程 OAuth）：
 
-- 每个人使用自己的 VPS；
-- 每个人使用自己的 Supabase 项目；
-- 每个人使用自己的小米账号和本地凭据；
-- 每个人配置自己的 Slack、Nightscout、ntfy 或其他可选服务。
+- 每位使用者运行自己独立的本机或 VPS 实例；
+- 每位使用者拥有独立的 PostgreSQL 数据库（或兼容的独立 Supabase 项目）；
+- 每位使用者保管自己的小米账号会话凭据；
+- 每位使用者单独配置可选的 Keycloak、Slack、Nightscout 或 ntfy。
 
-不要让多位朋友共用同一套部署。当前数据库没有 tenant_id，MCP 只支持一个 MCP_ALLOWED_SUBJECT，小米凭据和唤醒令牌也是全局配置。共享部署可能导致不同用户的数据互相覆盖或被错误读取。
+**不要让多位用户共用同一套部署。** 当前数据库没有 `tenant_id` 多租户行级隔离，远程 MCP 仅允许单一 `MCP_ALLOWED_SUBJECT`，小米凭据与唤醒令牌均为全局单用户配置。共用部署会导致不同用户的健康数据互相覆盖或越权读取。
+
+---
 
 ## 项目会处理哪些敏感数据
 
 根据启用的功能，系统可能处理：
 
-- 小米账号 ID、设备 ID、serviceToken、ssecurity 和 passToken；
-- 睡眠、心率、血氧、压力、体温、体重、经期、饮食、锻炼、血糖，以及新增的扩展心率/单点/动态指标与独立端点记录（睡眠画像、睡眠日记、睡眠节律、ECG/血压摘要）；
-- 可选离线原生皮温回放生成的本地 `algo_curse` 缓存文件；
-- 手机解锁时间、睡眠结束时间和同步时间；
-- 手机位置、地级市、区县、国家和天气；
-- Supabase 用户 ID、OAuth 访问令牌和 MCP 请求；
-- Slack 频道 ID、用户 OAuth 令牌或 webhook；
-- Nightscout 和 ntfy 的地址或访问令牌。
+- 小米账号 ID、设备 ID、`serviceToken`、`ssecurity` 与 `passToken`；
+- 睡眠、心率、血氧、压力、体温、体重体成分、经期、饮食、锻炼、血糖，以及扩展心率/单点/动态指标与 5 项独立端点记录（睡眠画像、睡眠日记、睡眠节律、ECG/血压摘要）；
+- （仅皮温手表且用户主动启用时）离线原生皮温回放生成的本地 `algo_curse` 缓存文件；
+- 手机解锁时间、睡眠结束时间与同步任务时间；
+- 手机降精度坐标、地级市、区县、国家与天气信息；
+- OAuth 2.1 用户主体 UUID（Keycloak 或 Supabase Auth）、访问令牌与 MCP 请求；
+- Slack 频道 ID、用户 OAuth 令牌或旧 Webhook；
+- Nightscout 与 ntfy 的服务地址或访问令牌。
 
-这些内容不应进入 Git、问题讨论、截图、聊天记录或公开日志。
+以上任何内容均**不应**进入 Git 仓库、公开 Issue、截图、聊天记录或公开日志。
 
-## 第三方数据流
+---
+
+## 第三方数据流与部署模式对比
+
+不同部署模式下的外部接触面差异明显：
+- **模式 A（本机自托管 PG + `stdio`）**：数据库与 MCP 均停留在你的本机；除核心必需的小米运动健康云端外，不依赖任何第三方数据库或身份托管商；
+- **模式 B（远程自托管 PG + Keycloak）**：数据与 OAuth 身份完全保存在你自己的 VPS/服务器；
+- **模式 C（Supabase 兼容路径）**：数据库与 OAuth 身份托管在 Supabase（可选兼容，非必需）。
 
 | 服务 | 可能收到的数据 | 是否必需 |
 | --- | --- | --- |
-| 小米账号与健康云 | 登录信息、会话 Cookie、设备标识、健康读写请求；启用原生周期回放时还会从官方 `*.fds.api.xiaomi.com` 下载加密皮温特征文件；调用 `get_daily_reports` 或 `get_sleep_summary` 时按需发起只读每日汇总报告查询（不写入 Supabase，仅保留短时脱敏内存缓存）；存在有效睡眠评分时，可选发起只读个人资料（未设置本地年龄/生日环境变量时）与同龄睡眠评分分布查询 | 核心同步必需 |
-| Supabase | 归一化健康记录、同步状态、晨报快照、降精度位置、OAuth 身份 | 当前架构必需 |
-| ChatGPT / MCP 客户端 | 用户主动查询的健康数据和晨报上下文 | 使用 AI 分析时必需 |
-| Nominatim | 用于反向地理编码的经纬度 | 可选；启用城市解析时使用 |
-| Open-Meteo | 用于天气查询的经纬度 | 可选；启用天气时使用 |
-| Slack | 报告编号、报告类型、标题和固定触发指令；正常情况下不发送完整健康数据 | 可选 |
-| Nightscout | 血糖读取请求和访问令牌 | 可选 |
-| ntfy | 小米登录过期提醒；配置私有主题时还会发送鉴权令牌 | 可选 |
-| jsDelivr | 不再使用；Supabase JavaScript SDK 已锁定版本并随项目本地发布 | 否 |
+| **小米账号与健康云** | 登录认证、会话 Cookie、设备能力列表、健康读写请求；按需调用 `get_user_profile` / `get_daily_reports` / `get_sleep_summary` 时发起只读资料或每日汇总报告查询（不写入数据库，仅日报保留短时脱敏内存缓存）；存在有效睡眠评分时可选发起只读个人资料（未设置本地年龄/生日时）与同龄睡眠分布查询；仅在主动启用可选皮温原生回放时从官方 `*.fds.api.xiaomi.com` 下载加密皮温特征文件 | 核心同步必需 |
+| **自托管 PostgreSQL / Keycloak** | 归一化健康记录、同步状态、晨报快照、降精度位置、单用户 OAuth 身份 | **首选自托管方案（数据留在你自己的主机，无第三方流转）** |
+| **Supabase** | 归一化健康记录、同步状态、晨报快照、降精度位置、OAuth 身份 | **可选兼容**（仅在采用传统 Supabase 路径时使用，可随时只读迁移至自托管 PG） |
+| **ChatGPT / 远程 MCP 客户端** | 用户主动查询的健康数据与晨报上下文 | 仅远程连接 AI 助手时必需（本地 `stdio` 模式不涉及云端 ChatGPT） |
+| **Nominatim** | 降精度后的经纬度（用于反向地理编码） | 可选；仅启用城市解析时使用 |
+| **Open-Meteo** | 降精度后的经纬度（用于天气查询） | 可选；仅启用天气功能时使用 |
+| **Slack** | 报告编号（`report_id`）、报告类型、标题与固定触发语；正常不发送完整健康数据 | 可选 |
+| **Nightscout** | 血糖读取请求与访问令牌 | 可选 |
+| **ntfy** | 小米登录过期提醒；配置私有主题时附带鉴权令牌 | 可选 |
+| **jsDelivr** | 不再使用；遗留 Supabase 授权页所需的 JS SDK 已锁定版本并本地打包 | 否 |
+
+---
 
 ## 位置隐私
 
-位置链路需要特别注意：
+位置链路默认采用最小化与降精度设计：
 
-1. 手机向 VPS 上传经纬度。
-2. VPS 会先把经纬度四舍五入到三位小数，约为百米级。
-3. 降精度后的坐标会写入 Supabase，并发送给 Nominatim 解析城市。
-4. 天气查询会把数据库中的降精度坐标发送给 Open-Meteo。
-5. `get_morning_context` 只返回地级市、区县和国家，不返回经纬度。
-6. 服务关闭了 Uvicorn 客户端 IP access log，也不会从公网 IP 推断位置。
+1. 手机仅在相对上次上传移动至少 1 公里后，向你的 VPS 上传经纬度；
+2. VPS 在写入数据库前将经纬度四舍五入至三位小数（约百米级）；
+3. 降精度坐标才会被写入数据库并发送给 Nominatim 解析地级市/区县；
+4. 天气查询使用数据库中的降精度坐标请求 Open-Meteo；
+5. `get_morning_context` 只返回地级市、区县与国家名称，**不返回经纬度**；
+6. 服务已关闭 Uvicorn 客户端 IP access log，且不根据公网 IP 推断位置。
 
-原始坐标只在手机到 VPS 的请求中出现，第三方位置服务收到的是降精度坐标。不接受任何第三方位置处理的用户仍应关闭城市解析和天气功能，或改用自托管服务。
+原始经纬度仅出现在手机至 VPS 的 HTTPS 请求中。若你不接受任何第三方地理位置或天气处理，请关闭定位上传、城市解析与天气功能，或改用自托管 Nominatim / 天气服务。
 
-## 凭据保存
+---
 
-- .env、.env 的备份变体和 Xiaomi 凭据文件必须保持未跟踪状态。
-- 交互式登录生成的 Xiaomi 凭据文件会尝试设置为 0600。
-- 用户仍应手工确认 VPS 上 .env 和凭据文件权限为 0600。
-- Supabase service-role key 只能存在于服务器，绝不能进入浏览器或 ChatGPT。
-- MCP_PUBLIC_URL、Supabase publishable key 和普通项目 URL 可以公开；service-role key 不可以。
-- Slack user token、webhook、Nightscout token 和 wake-probe token 都属于秘密。
-- 不要把异常对象、完整请求头、Cookie 或原始 API 响应直接写入公开日志。
+## 凭据与容器安全
 
-## 数据库权限
+- `.env`、`.env.*` 备份变体与 `xiaomi-credentials*.json` 必须保持 Git 未跟踪状态，宿主机权限应为 `0600`；
+- 交互式扫码/密码登录生成的凭据文件会原子写入并尝试设置 `0600`；
+- Docker 官方编排默认以非 root（`10001:10001`）、只读根文件系统（`read_only: true`）、`cap_drop: [ALL]`、`no-new-privileges:true` 运行，且仅绑定 `127.0.0.1`；
+- PostgreSQL 管理员密码、Supabase Secret / `service_role` key、Slack 用户令牌、Nightscout 令牌、ntfy 令牌与 `WAKE_PROBE_TOKEN` 均只能留在受保护的服务端环境中，绝不能暴露给浏览器、ChatGPT 或 Git；
+- 排查问题时优先使用 `mi-health-link show-config` 查看脱敏配置，切勿将异常堆栈、完整请求头、Cookie 或原始响应粘贴到公开场合。
 
-新部署使用 `migrations/00000000_bootstrap.sql`。其中 20 张健康、同步、位置和晨报表都启用了 RLS，并显式撤销 `anon` 和 `authenticated` 的表权限；服务端通过 `service_role` 访问。MCP 还会校验 Supabase JWT 的签名、issuer、audience、scope 和唯一允许的 subject。
+---
 
-仍需注意：
+## 数据库权限边界
 
-- `service_role` key 会绕过 RLS，一旦泄露等同于数据库高权限泄露；
-- 旧部署需要执行 `migrations/20260917_harden_data_api_privileges.sql`，不能只更新代码；
-- 当前没有多用户行级隔离设计，不允许多人共用一套部署；
-- RLS 和 Data API 是否暴露表是两个不同的安全层，部署后应同时检查。
+### 1. 自托管 PostgreSQL（首选）
 
-## OAuth 页面风险
+- 严格区分**建表/迁移账号**（持有表所有权，仅在 `init-db`、恢复备份或 `migrate-postgres` 时离线使用）与**运行时最小权限应用账号**（`mi_health_app`，写入常驻 `.env` 的 `DATABASE_URL`）；
+- `deploy/self-hosted/postgres-init/02_app_role.sh` 创建的 `mi_health_app` 具备 `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`，无建表与改序列权限，对 `morning_context_snapshots` 仅有只追加 `SELECT, INSERT` 权限（无 `UPDATE`/`DELETE`）。
 
-OAuth 页面设置了 no-store、CSP、no-referrer、禁止 iframe 和 MIME 嗅探等安全响应头。Supabase SDK 已锁定版本并打包进项目静态资源，登录页面不会再从第三方 CDN 加载 JavaScript。
+### 2. Supabase 兼容路径
 
-仓库中的 `web/oauth-consent.js` 是源码，`src/mi_health_link/static/oauth-consent.js` 是随 Python 包发布的浏览器文件。修改源码后应使用 Node.js 22 执行 `npm ci` 和 `npm run build:oauth`，并提交新的 bundle 与 `package-lock.json`。
+- 新建 Supabase 项目使用 `migrations/00000000_bootstrap.sql`，20 张表均启用 RLS 并显式撤销 `anon` 与 `authenticated` 角色权限，由服务端通过 Secret / `service_role` key 访问；
+- 旧部署需确认已应用 `migrations/20260917_harden_data_api_privileges.sql`；
+- `service_role` / Secret key 会绕过 RLS，一旦泄露须立即轮换。
 
-## 日志与消息
+---
 
-当前实现采取了以下措施：
+## OAuth 2.1 与远程访问控制
+
+- 远程 HTTP 模式（`MCP_TRANSPORT=http`）**始终强制 OAuth 2.1 JWT 校验**，不提供关闭远程鉴权的开关；
+- `JWTTokenVerifier` 仅接受 `use="sig"` 的 `RS256` / `ES256` 非对称签名密钥（拒绝 `HS256` 与 `none`），并严格校验签名、`iss`、`aud`、`exp`、`sub == MCP_ALLOWED_SUBJECT` 与全部 `MCP_REQUIRED_SCOPES`；
+- 使用自托管 Keycloak 时，登录与授权确认完全由 Keycloak 自身页面完成，本地 `/oauth/consent` 返回 `404`；
+- 使用遗留 Supabase 授权页时，页面强制下发 `Cache-Control: no-store`、CSP、`Referrer-Policy: no-referrer`、禁止 `iframe` 嵌入与 `X-Content-Type-Options: nosniff`，前端 SDK 已本地锁定打包，不请求外部 CDN。
+
+---
+
+## 日志脱敏与可选沙箱边界
 
 - MCP 服务关闭客户端 IP access log；
-- 唤醒和位置接口不记录 Bearer 令牌、请求头、坐标、城市、设备别名或睡眠明细；
-- 晨报日志只保留处理状态，不记录醒来时间、睡眠分钟数、报告编号或原始记录编号；
-- 新增独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）在归一化入库前会剥离账号/设备标识以及原始医疗波形或文件下载链接，且默认不注入每日晨报快照；
-- 可选原生皮温回放与可选原生睡眠评分回放均只读校验用户自备合法 APK 内的固定 SHA-256 库（`libmi-algo-menstrual.so`、`libsleepquality.so`），并在无外网、禁止系统调用的 Unicorn ARM64 沙箱中执行；下载皮温特征时仅允许 `https://*.fds.api.xiaomi.com` 主机并临时屏蔽 `httpx`/`httpcore` 调试日志；本地 `algo_curse` 缓存原子写入且权限固定为 `0600`；
-- `get_user_profile` 按需只读查询小米云，返回资料和目标白名单字段。默认隐藏生日，显式传入 `include_birth=true` 时才返回完整生日。不会返回姓名、账号和设备标识，也不会将资料写入数据库。调用方可以看到返回的个人资料。
-- `get_daily_reports` 与 `get_sleep_summary` 按需拉取的小米每日汇总报告仅做只读白名单清洗（不写入数据库），在缓存和返回前剥离 `uid`、`sid`、`did`、`dbKey`、`source_sid_list`、`source_record_id` 与令牌字段，并对上游异常与超时返回脱敏错误码；可选小米云同龄睡眠对比（`sleep_peer`）仅在存在有效睡眠评分时执行只读请求，返回结果与失败原因均经过脱敏，绝不暴露凭据、年龄、生日、文件路径或原始上游报错文本；
-- Slack 的错误文本会尝试隐藏已配置的令牌；
-- Slack 正常只发送 report_id 等触发元数据，健康内容由受保护的 MCP 读取。
+- 唤醒与位置接口不记录 Bearer 令牌、请求头、坐标、城市、设备别名或睡眠明细；
+- 晨报日志仅保留处理状态，不记录醒来时间、睡眠时长、报告编号或原始记录 ID；
+- 5 项独立端点指标（`sleep_animal`、`sleep_diary`、`sleep_wake_circle`、`mc_ecg`、`mc_blood_pressure`）在入库前自动剥离账号/设备标识以及原始医疗波形或文件下载链接，且默认不注入每日晨报快照；
+- `get_daily_reports` 与 `get_sleep_summary` 按需拉取的小米每日汇总报告仅做只读白名单清洗（不入库），缓存与返回前剥离 `uid`、`sid`、`did`、`dbKey`、`source_sid_list`、`source_record_id` 与令牌字段，并对上游异常与可选 `sleep_peer` 同龄对比返回脱敏错误码；
+- `get_user_profile` 按需只读查询小米云，返回资料和目标白名单字段；默认隐藏生日，显式传入 `include_birth=true` 时才返回完整生日；不返回姓名、账号和设备标识，也不会将资料写入数据库（调用方可见返回的个人资料）；
+- （仅当皮温手表用户主动配置自备合法 APK 时）可选离线原生回放只读校验固定 SHA-256 的库文件，并在无外网、禁止系统调用且限步数/限时的 Unicorn ARM64 沙箱中执行；下载加密皮温特征仅允许 `https://*.fds.api.xiaomi.com` 主机并临时屏蔽底层 HTTP 调试日志；本地缓存原子写入且权限固定为 `0600`；
+- Slack 报错文本尝试屏蔽已配置令牌；正常触发消息只含 `report_id` 等最小元数据。
 
-仍应避免使用 debug HTTP 日志，因为底层库可能输出 URL、响应体或请求元数据。诊断命令可能打印原始小米响应，运行时应把终端和日志视为敏感环境。
+> 仍应避免在生产环境开启 `httpx` / `httpcore` debug 日志，并将手动运行诊断命令（如 `probe`）的终端视为敏感环境。
 
-## 原始数据和删除
+---
 
-普通同步已转向直接写入归一化记录，但以下场景仍可能保存原始 JSON：
+## 原始健康 JSON、备份与彻底删除
 
-- 特殊端点探索；
-- 手工 probe；
-- 已验证键的诊断工具；
-- 旧版本留下的 raw_records；
-- 饮食、锻炼等专用表中的 raw 字段。
+普通同步已优先直接写入归一化表，但以下路径仍可能保留原始 JSON：
+- 特殊端点探索与手工 `probe`；
+- 旧数据库留存的 `raw_records`；
+- 饮食、锻炼及旧睡眠查询依赖的 `raw` 字段。
 
-当前没有统一的数据保留期限，也没有“一键删除我的全部数据”命令。停止使用时至少应：
+当前没有统一的数据保留期限自动清理任务，也没有“一键删除全部数据”命令。备份加密与停用后的彻底清除步骤（含停止容器/systemd、撤销令牌、删除本地文件、销毁数据库与清理历史备份）请直接遵循 [备份与恢复指南](docs/BACKUP_AND_RESTORE.md#四定期演练与彻底注销删除)。
 
-1. 停止并禁用相关 systemd 服务和定时器；
-2. 撤销小米、Slack、Nightscout、ntfy 等令牌；
-3. 删除 VPS 上的 .env 和 Xiaomi 凭据；
-4. 删除或销毁对应的 Supabase 项目；
-5. 检查备份、日志、GitHub Actions artifact 和终端记录。
+---
 
-## 本次公开前审计结论
+## 自托管部署前隐私与安全自检表
 
-本地规则扫描没有在当前待发布文件中发现明显的真实 Slack、GitHub、Google、JWT、Supabase 项目地址或私钥格式。真实 `.env` 和 `xiaomi-credentials.json` 未被 Git 跟踪，当前权限均为 `0600`。
+部署或二次修改前，请逐项核对：
 
-当前待发布文件已使用 gitleaks 8.30.1 扫描，除 `.gitleaks.toml` 中四个精确的文档/测试假值外，没有发现秘密。创建新仓库后仍应再次扫描完整的新历史。
-
-旧 Git 历史包含真实作者邮箱，也曾包含个人域名、设备别名、测试 SID 和位置示例。计划创建全新的公开仓库是正确做法：只复制清理后的工作树，不复制 .git。
-
-## 创建全新公开仓库前的检查表
-
-- [ ] 不复制旧 .git 目录。
-- [ ] 确认 .env、.env.save、凭据、数据库导出、APK、日志和缓存均未复制。
-- [ ] 运行 git status 和 git ls-files，逐项检查待发布文件。
-- [ ] 使用 gitleaks 或 TruffleHog 扫描。
-- [ ] 选择并添加 LICENSE；未添加许可证前，其他人默认没有明确的复制和修改授权。
-- [ ] 替换或撤销任何曾经出现在截图、终端或聊天中的令牌。
-- [x] Supabase bootstrap 已包含全量建表、RLS 和公开角色权限撤销；仍需在全新项目实际运行验证。
-- [x] 公开仓库仅保留无 Secrets 的测试 CI（`.github/workflows/ci.yml`），已移除私有 VPS 部署与探测工作流。
-- [ ] 从全新 VPS、全新 Supabase 和全新小米凭据完成一次安装演练。
-- [ ] 确认 README、PROJECT_STATUS.md 和本文与代码一致。
-- [ ] 明确声明本项目不是医疗设备，经期和健康分析不能用于诊断或治疗。
+- [ ] 仅单人独立使用，未与他人共享数据库、凭据或 `MCP_ALLOWED_SUBJECT`。
+- [ ] `.env`、`xiaomi-credentials.json` 及任何备份归档权限为 `0600`，且未被 Git 跟踪。
+- [ ] PostgreSQL 运行时 `DATABASE_URL` 使用最小权限角色 `mi_health_app`，而非 `postgres` 超级用户。
+- [ ] MCP（`8765`）、PostgreSQL（`5432`）与 Keycloak（`8080`）仅绑定 `127.0.0.1`，公网入口仅通过有效 TLS 反向代理暴露。
+- [ ] 远程接入已验证未携带 JWT 访问 `/mcp` 返回 `401`。
+- [ ] 启用位置/天气前已明确了解经纬度降精度规则与 Nominatim / Open-Meteo 第三方流向。
+- [ ] 如需提交公开 PR，已运行 `gitleaks dir . --redact` 确认无密钥、无真实健康数据、无 APK/`.so`。
+- [ ] 已理解本项目不是医疗器械，所有健康、睡眠与周期估计均不用于医疗诊断、治疗或避孕决策。

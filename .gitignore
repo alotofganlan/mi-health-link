@@ -21,3 +21,30 @@ dist/
 presets.json
 *.apk
 *.so
+
+# Host updater state, lock, logs & verified backups
+.mi-health-link-updater/
+backups/
+mi-health-link-backups/
+
+# Database backups & data volume archives (never commit personal health data)
+*.dump
+*.dump.*
+*.pgdump
+*.sql.gz
+*.sql.zst
+*.sql.bz2
+*.sql.xz
+*.sql.gpg
+*.sql.age
+mi_health_data*.tar
+mi_health_data*.tar.*
+*.tar.gz
+*.tgz
+*.tar.zst
+*.tar.bz2
+*.tar.xz
+*.tar.gpg
+*.tar.age
+*.gpg
+*.age

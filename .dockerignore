@@ -35,8 +35,30 @@ presets.json
 *.sqlite3
 *.log
 logs/
+.mi-health-link-updater/
 backups/
+mi-health-link-backups/
 secrets/
+*.dump
+*.dump.*
+*.pgdump
+*.sql.gz
+*.sql.zst
+*.sql.bz2
+*.sql.xz
+*.sql.gpg
+*.sql.age
+mi_health_data*.tar
+mi_health_data*.tar.*
+*.tar.gz
+*.tgz
+*.tar.zst
+*.tar.bz2
+*.tar.xz
+*.tar.gpg
+*.tar.age
+*.gpg
+*.age
 
 # Tests, docs, frontend build toolchain & host systemd/self-hosted assets
 tests/
@@ -48,6 +70,7 @@ package-lock.json
 deploy/self-hosted/
 deploy/*.service
 deploy/*.timer
+deploy/mi-health-link-update.py
 deploy/prepare-nightscout-auth.sh
 deploy/mi-health-link-nightscout-sync-runner.sh
 *.md

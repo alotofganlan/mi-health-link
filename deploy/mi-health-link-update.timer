@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Mi Health Link stable releases daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+Unit=mi-health-link-update.service
+
+[Install]
+WantedBy=timers.target

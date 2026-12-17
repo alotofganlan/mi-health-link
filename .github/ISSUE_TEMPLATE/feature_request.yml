@@ -1,0 +1,53 @@
+name: 功能建议 / Feature Request
+description: 提出新能力、指标支持、运维改进或文档优化建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提出改进建议！请先查看 [PROJECT_STATUS.md](https://github.com/alotofganlan/mi-health-link/blob/main/PROJECT_STATUS.md) 与 [ROADMAP.md](https://github.com/alotofganlan/mi-health-link/blob/main/ROADMAP.md) 了解当前能力与非目标边界。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属领域 / Area
+      options:
+        - 自托管 PostgreSQL / Docker 部署与运维
+        - 小米健康指标同步与设备能力门控
+        - MCP 工具与分析能力
+        - 认证、安全与隐私保护
+        - 晨报 / Automate / Slack / Nightscout 集成
+        - 文档与社区体验
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点 / Problem & Use Case
+      description: 你想解决什么问题？目前哪里不够顺手？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 你理想中的交互、CLI 命令、MCP 工具或配置方式是什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: privacy_impact
+    attributes:
+      label: 隐私、安全与合规考量 / Privacy & Compliance Considerations
+      description: 该功能是否涉及新增第三方服务、敏感字段、写回云端操作或硬件专属能力？（无需留空即可）
+
+  - type: checkboxes
+    id: pr_willingness
+    attributes:
+      label: 参与意愿 / Contribution
+      options:
+        - label: 如果方案确认，我愿意尝试提交 Pull Request 实现或补充合成测试。
+          required: false

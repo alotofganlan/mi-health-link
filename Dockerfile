@@ -5,7 +5,7 @@
 # -----------------------------------------------------------------------------
 FROM python:3.12-slim AS builder
 
-ARG INSTALL_EXTRAS=""
+ARG INSTALL_EXTRAS="menstrual-replay"
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -16,15 +16,22 @@ WORKDIR /build
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --upgrade pip wheel \
-    && if [ -n "${INSTALL_EXTRAS}" ]; then \
-         /opt/venv/bin/pip install ".[${INSTALL_EXTRAS}]"; \
-       else \
-         /opt/venv/bin/pip install .; \
-       fi \
-    && /opt/venv/bin/pip uninstall -y pip wheel || true \
-    && find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} +
+RUN set -eu; \
+    python -m venv /opt/venv; \
+    /opt/venv/bin/pip install --upgrade pip wheel; \
+    case "${INSTALL_EXTRAS}" in \
+      ""|"menstrual-replay") \
+        /opt/venv/bin/pip install ".[menstrual-replay]"; \
+        ;; \
+      "none") \
+        /opt/venv/bin/pip install .; \
+        ;; \
+      *) \
+        /opt/venv/bin/pip install ".[${INSTALL_EXTRAS}]"; \
+        ;; \
+    esac; \
+    /opt/venv/bin/pip uninstall -y pip wheel; \
+    find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} +
 
 
 # -----------------------------------------------------------------------------
@@ -32,7 +39,7 @@ RUN python -m venv /opt/venv \
 # -----------------------------------------------------------------------------
 FROM python:3.12-slim AS runtime
 
-ARG VERSION="0.6.0"
+ARG VERSION="0.7.0"
 ARG REVISION="unknown"
 ARG CREATED=""
 
@@ -52,19 +59,20 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     HOME="/data" \
     XDG_STATE_HOME="/data/state" \
     TZ="Asia/Shanghai" \
-    XIAOMI_CREDENTIALS_FILE="/data/xiaomi-credentials.json" \
     MCP_HOST="0.0.0.0" \
     MCP_PORT="8765" \
     MCP_TRANSPORT="http"
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 --system mihealth \
-    && useradd --uid 10001 --gid 10001 --system --home-dir /data --shell /usr/sbin/nologin mihealth \
-    && mkdir -p /data/state \
-    && chown -R 10001:10001 /data \
-    && chmod 0700 /data /data/state
+RUN set -eu; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid 10001 --system mihealth; \
+    useradd --uid 10001 --gid 10001 --system --home-dir /data --shell /usr/sbin/nologin mihealth; \
+    mkdir -p /data/state; \
+    chown -R 10001:10001 /data; \
+    chmod 0700 /data /data/state
 
 COPY --from=builder --chown=0:0 /opt/venv /opt/venv
 COPY --chmod=0755 deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

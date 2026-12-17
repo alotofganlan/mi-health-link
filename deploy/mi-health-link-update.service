@@ -1,0 +1,11 @@
+[Unit]
+Description=Mi Health Link Docker Compose host updater
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/mi-health-link
+ExecStart=/usr/bin/python3 %h/mi-health-link/deploy/mi-health-link-update.py --compose-dir %h/mi-health-link run --scheduled
+Nice=10
+UMask=0077

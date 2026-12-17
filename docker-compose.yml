@@ -1,18 +1,56 @@
 # Production-ready self-hosted Mi Health Link stack:
 #   - PostgreSQL 16 (least-privilege app role, automatic bootstrap schema)
 #   - Mi Health Link MCP server (non-root, read-only rootfs, localhost-only port)
-#   - Mi Health Link periodic sync worker (15m default, graceful SIGTERM)
+#   - Mi Health Link periodic sync worker (15m default, structured health check, graceful SIGTERM)
 #   - Optional Keycloak OAuth 2.1 stack (`docker compose --profile keycloak up -d`)
 #
-# Quickstart: see docs/DOCKER.md
+# Security boundaries:
+#   - Default image is pinned to a stable release tag (never `:latest` or `:main`).
+#   - App services (`mcp`, `sync`) NEVER mount `/var/run/docker.sock`.
+#   - App services do NOT load `.env` via `env_file`; only explicitly allowlisted
+#     runtime variables are passed in, so `POSTGRES_ADMIN_PASSWORD`, `KEYCLOAK_*`,
+#     `MIGRATION_DATABASE_URL`, and host updater settings never enter app containers.
+#   - Existing external PostgreSQL deployments can set `DATABASE_URL` in `.env` and
+#     manage only app containers with: `docker compose up -d --no-deps mcp sync`
+#
+# Quickstart: see docs/DOCKER.md and docs/UPDATES.md
+
+x-app-env: &app-env
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-postgres}
+  DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-mi_health_app}:${POSTGRES_APP_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-mi_health_link}}
+  SUPABASE_URL: ${SUPABASE_URL:-}
+  SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+  XIAOMI_REGION: ${XIAOMI_REGION:-cn}
+  XIAOMI_CREDENTIALS_FILE: /data/xiaomi-credentials.json
+  XIAOMI_USER_AGENT: ${XIAOMI_USER_AGENT:-}
+  XIAOMI_PASS_TOKEN: ${XIAOMI_PASS_TOKEN:-}
+  XIAOMI_DEVICE_ID: ${XIAOMI_DEVICE_ID:-}
+  XIAOMI_AUTH_NTFY_URL: ${XIAOMI_AUTH_NTFY_URL:-}
+  XIAOMI_AUTH_NTFY_TOKEN: ${XIAOMI_AUTH_NTFY_TOKEN:-}
+  XIAOMI_AUTH_NTFY_COOLDOWN_SECONDS: ${XIAOMI_AUTH_NTFY_COOLDOWN_SECONDS:-21600}
+  XIAOMI_AUTH_NTFY_STATE_FILE: ${XIAOMI_AUTH_NTFY_STATE_FILE:-}
+  MI_HEALTH_MENSTRUAL_APK: ${MI_HEALTH_MENSTRUAL_APK:-}
+  MI_HEALTH_ALGO_CURSE_FILE: ${MI_HEALTH_ALGO_CURSE_FILE:-}
+  MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS: ${MI_HEALTH_ALGO_CURSE_MAX_AGE_DAYS:-7}
+  MI_HEALTH_DAILY_REPORT_TIMEOUT_SECONDS: ${MI_HEALTH_DAILY_REPORT_TIMEOUT_SECONDS:-}
+  MI_HEALTH_USER_AGE: ${MI_HEALTH_USER_AGE:-}
+  MI_HEALTH_USER_BIRTHDAY: ${MI_HEALTH_USER_BIRTHDAY:-}
+  MI_HEALTH_SLEEP_PEER_TIMEOUT_SECONDS: ${MI_HEALTH_SLEEP_PEER_TIMEOUT_SECONDS:-}
+  WAKE_TIMEZONE: ${WAKE_TIMEZONE:-Asia/Shanghai}
+  TZ: ${TZ:-Asia/Shanghai}
 
 x-app-common: &app-common
-  image: ${MI_HEALTH_IMAGE:-ghcr.io/alotofganlan/mi-health-link:latest}
+  # Pin to a stable release tag (or tag@sha256:<digest>) to prevent `main` from
+  # overwriting deployments via floating `:latest`.
+  # Before the first v0.7.0 image is published to GHCR, build locally and start with:
+  #   docker compose build mcp sync && docker compose up -d --pull never mcp sync
+  image: ${MI_HEALTH_IMAGE:-ghcr.io/alotofganlan/mi-health-link:0.7.0}
   build:
     context: .
     dockerfile: Dockerfile
     args:
       INSTALL_EXTRAS: ${INSTALL_EXTRAS:-}
+      VERSION: ${MI_HEALTH_BUILD_VERSION:-0.7.0}
   restart: unless-stopped
   init: true
   read_only: true
@@ -22,15 +60,8 @@ x-app-common: &app-common
     - no-new-privileges:true
   tmpfs:
     - /tmp:size=64m,noexec,nosuid
-  env_file:
-    - path: .env
-      required: false
-  environment:
-    STORAGE_BACKEND: postgres
-    DATABASE_URL: postgresql://${POSTGRES_APP_USER:-mi_health_app}:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}@postgres:5432/mi_health_link
-    XIAOMI_REGION: ${XIAOMI_REGION:-cn}
-    XIAOMI_CREDENTIALS_FILE: /data/xiaomi-credentials.json
-    TZ: ${TZ:-Asia/Shanghai}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   volumes:
     - mi_health_data:/data
   depends_on:
@@ -42,17 +73,17 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: mi_health_link
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-mi_health_link}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-}
       MI_HEALTH_APP_USER: ${POSTGRES_APP_USER:-mi_health_app}
-      MI_HEALTH_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}
+      MI_HEALTH_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./migrations/00000000_postgres_bootstrap.sql:/docker-entrypoint-initdb.d/01_bootstrap.sql:ro
       - ./deploy/self-hosted/postgres-init/02_app_role.sh:/docker-entrypoint-initdb.d/02_app_role.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d mi_health_link"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -61,34 +92,73 @@ services:
     <<: *app-common
     command: ["mcp"]
     environment:
-      STORAGE_BACKEND: postgres
-      DATABASE_URL: postgresql://${POSTGRES_APP_USER:-mi_health_app}:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}@postgres:5432/mi_health_link
-      XIAOMI_REGION: ${XIAOMI_REGION:-cn}
-      XIAOMI_CREDENTIALS_FILE: /data/xiaomi-credentials.json
-      TZ: ${TZ:-Asia/Shanghai}
+      <<: *app-env
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8765
-      MCP_TRANSPORT: http
+      MCP_TRANSPORT: ${MCP_TRANSPORT:-http}
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-}
+      MCP_OAUTH_ISSUER_URL: ${MCP_OAUTH_ISSUER_URL:-}
+      MCP_OAUTH_JWKS_URL: ${MCP_OAUTH_JWKS_URL:-}
+      MCP_OAUTH_AUDIENCE: ${MCP_OAUTH_AUDIENCE:-}
+      MCP_SELF_HOSTED_OAUTH_ISSUER_URL: ${MCP_SELF_HOSTED_OAUTH_ISSUER_URL:-}
+      MCP_SELF_HOSTED_OAUTH_SIGNING_KEY: ${MCP_SELF_HOSTED_OAUTH_SIGNING_KEY:-}
+      MCP_SELF_HOSTED_OAUTH_SIGNING_KEY_FILE: ${MCP_SELF_HOSTED_OAUTH_SIGNING_KEY_FILE:-}
+      MCP_SELF_HOSTED_OAUTH_CLIENTS_JSON: ${MCP_SELF_HOSTED_OAUTH_CLIENTS_JSON:-}
+      MCP_ALLOWED_SUBJECT: ${MCP_ALLOWED_SUBJECT:-}
+      MCP_REQUIRED_SCOPES: ${MCP_REQUIRED_SCOPES:-openid}
+      SUPABASE_AUTH_ISSUER_URL: ${SUPABASE_AUTH_ISSUER_URL:-}
+      SUPABASE_AUTH_JWKS_URL: ${SUPABASE_AUTH_JWKS_URL:-}
+      SUPABASE_AUTH_AUDIENCE: ${SUPABASE_AUTH_AUDIENCE:-}
+      SUPABASE_PROJECT_URL: ${SUPABASE_PROJECT_URL:-}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
+      WAKE_PROBE_TOKEN: ${WAKE_PROBE_TOKEN:-}
+      WAKE_PROBE_DEVICE: ${WAKE_PROBE_DEVICE:-primary_phone}
+      WAKE_PROBE_SYNC_COOLDOWN_SECONDS: ${WAKE_PROBE_SYNC_COOLDOWN_SECONDS:-720}
+      WAKE_UNLOCK_WINDOW_MINUTES: ${WAKE_UNLOCK_WINDOW_MINUTES:-120}
+      WAKE_LOCATION_WINDOW_MINUTES: ${WAKE_LOCATION_WINDOW_MINUTES:-120}
+      WAKE_FIRST_REPORT_TIME: ${WAKE_FIRST_REPORT_TIME:-05:00}
+      WAKE_GEOCODER_URL: ${WAKE_GEOCODER_URL:-}
+      WAKE_WEATHER_URL: ${WAKE_WEATHER_URL:-}
+      MORNING_REPORT_CMD: ${MORNING_REPORT_CMD:-}
+      MORNING_REPORT_TIMEOUT_SECONDS: ${MORNING_REPORT_TIMEOUT_SECONDS:-300}
+      SLACK_USER_TOKEN: ${SLACK_USER_TOKEN:-}
+      SLACK_CHANNEL_ID: ${SLACK_CHANNEL_ID:-}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
     ports:
       # Bind localhost only; terminate HTTPS via Caddy, Nginx, or Traefik.
       - "127.0.0.1:${MCP_PORT:-8765}:8765"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import json, os, sys, urllib.request; port = (os.getenv('MCP_PORT') or '8765').strip() or '8765'; resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3); body = json.loads(resp.read().decode('utf-8')); sys.exit(0 if resp.status == 200 and isinstance(body, dict) and body.get('status') == 'ok' else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
   sync:
     <<: *app-common
     command: ["sync-loop"]
     environment:
-      STORAGE_BACKEND: postgres
-      DATABASE_URL: postgresql://${POSTGRES_APP_USER:-mi_health_app}:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD in .env}@postgres:5432/mi_health_link
-      XIAOMI_REGION: ${XIAOMI_REGION:-cn}
-      XIAOMI_CREDENTIALS_FILE: /data/xiaomi-credentials.json
-      TZ: ${TZ:-Asia/Shanghai}
+      <<: *app-env
       SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-900}
       SYNC_RECENT_WINDOW_HOURS: ${SYNC_RECENT_WINDOW_HOURS:-24}
+      SYNC_RUN_TIMEOUT_SECONDS: ${SYNC_RUN_TIMEOUT_SECONDS:-}
+      SYNC_HEALTH_MAX_CONSECUTIVE_FAILURES: ${SYNC_HEALTH_MAX_CONSECUTIVE_FAILURES:-1}
+      SYNC_HEALTH_MAX_AGE_SECONDS: ${SYNC_HEALTH_MAX_AGE_SECONDS:-}
+      SYNC_HEALTH_ALLOW_WAITING_CREDENTIALS: ${SYNC_HEALTH_ALLOW_WAITING_CREDENTIALS:-false}
+      NIGHTSCOUT_URL: ${NIGHTSCOUT_URL:-}
+      NIGHTSCOUT_TOKEN: ${NIGHTSCOUT_TOKEN:-}
+      NIGHTSCOUT_API_SECRET_SHA1: ${NIGHTSCOUT_API_SECRET_SHA1:-}
     healthcheck:
-      test: ["CMD-SHELL", "test -f /tmp/sync-heartbeat"]
-      interval: 60s
-      timeout: 5s
-      start_period: 30s
+      test: ["CMD", "/usr/local/bin/docker-entrypoint.sh", "sync-health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
       retries: 3
 
   # Optional self-hosted OAuth 2.1 / OIDC identity provider for remote ChatGPT / MCP clients.

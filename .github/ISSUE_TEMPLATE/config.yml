@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密报告（Security Advisory）
+    url: https://github.com/alotofganlan/mi-health-link/security/advisories/new
+    about: 发现安全或隐私漏洞请务必通过私密安全通道报告，切勿在公开 Issue 中粘贴密钥、令牌或利用细节。
+  - name: 部署与运维文档（Docker / 自托管 PostgreSQL）
+    url: https://github.com/alotofganlan/mi-health-link/blob/main/docs/DOCKER.md
+    about: 提问前可先查阅 Docker 部署、自托管 PostgreSQL、Keycloak 与备份恢复指南。

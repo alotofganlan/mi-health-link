@@ -7,6 +7,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      auto_update_compatible:
+        description: "Explicitly mark stable tag as compatible for auto_update (only effective when zero DB migrations exist)"
+        type: boolean
+        default: false
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -20,10 +25,110 @@ permissions:
   contents: read
 
 jobs:
-  smoke-test:
-    name: Build & Smoke Test (linux/amd64)
+  prepare:
+    name: Classify Ref & Verify Version Consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      is_stable: ${{ steps.plan.outputs.is_stable }}
+      is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
+      version: ${{ steps.plan.outputs.version }}
+      oci_version: ${{ steps.plan.outputs.oci_version }}
+      image: ${{ steps.plan.outputs.image }}
+      short_sha: ${{ steps.plan.outputs.short_sha }}
+      candidate_tag: ${{ steps.plan.outputs.candidate_tag }}
+      immutable_tag: ${{ steps.plan.outputs.immutable_tag }}
+      numeric_tags: ${{ steps.plan.outputs.numeric_tags }}
+      promote_tags: ${{ steps.plan.outputs.promote_tags }}
+      update_latest: ${{ steps.plan.outputs.update_latest }}
+      create_github_release: ${{ steps.plan.outputs.create_github_release }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Classify ref and compute release tag plan
+        id: plan
+        run: |
+          python scripts/release_tools.py classify-ref \
+            --ref "${GITHUB_REF}" \
+            --sha "${GITHUB_SHA}" \
+            --image "${REGISTRY}/${IMAGE_NAME}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Verify version consistency and Dockerfile hardening
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            python scripts/release_tools.py verify-version --expected-tag "${GITHUB_REF}"
+          else
+            python scripts/release_tools.py verify-version
+          fi
+
+  test:
+    name: Full Test Suite
+    needs: [prepare]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Ensure PostgreSQL 16+ tools for isolated tests
+        run: |
+          PG_BIN="$(find /usr/lib/postgresql -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$PG_BIN" ] || [ ! -x "$PG_BIN/initdb" ] || [ ! -x "$PG_BIN/pg_ctl" ]; then
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql-16
+            PG_BIN="/usr/lib/postgresql/16/bin"
+          fi
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+          "$PG_BIN/initdb" --version
+      - name: Install package with dev and optional replay dependencies
+        run: python -m pip install -e ".[dev,menstrual-replay]"
+      - name: Run pytest
+        run: PYTHON_DOTENV_DISABLED=1 pytest -q
+
+  security-scan:
+    name: Repository & Dependency Security Scan
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Trivy filesystem, misconfiguration, and secret scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          skip-dirs: tests
+          exit-code: "1"
+      - name: Install Python security scanners
+        run: python -m pip install -e ".[menstrual-replay]" pip-audit bandit
+      - name: Audit Python dependencies (pip-audit)
+        run: pip-audit --progress-spinner off
+      - name: Static Python security analysis (bandit)
+        run: bandit -r src scripts -ll -ii --skip B324
+
+  build-and-smoke:
+    name: Build, Verify & Scan Image (linux/amd64)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
@@ -36,32 +141,71 @@ jobs:
           load: true
           tags: mi-health-link:ci-test
           build-args: |
+            INSTALL_EXTRAS=menstrual-replay
+            VERSION=${{ needs.prepare.outputs.oci_version }}
             REVISION=${{ github.sha }}
             CREATED=${{ github.event.head_commit.timestamp }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify non-root user, CLI entrypoint, and bundled assets
+      - name: Verify non-root user, version, assets, open-source replay deps, and absence of APK
+        env:
+          EXPECTED_PKG_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_OCI_VERSION: ${{ needs.prepare.outputs.oci_version }}
         run: |
           set -eu
           UID_OUT="$(docker run --rm --entrypoint id mi-health-link:ci-test -u)"
+          GID_OUT="$(docker run --rm --entrypoint id mi-health-link:ci-test -g)"
           test "$UID_OUT" = "10001"
+          test "$GID_OUT" = "10001"
+          LABEL_VER="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' mi-health-link:ci-test)"
+          test "$LABEL_VER" = "$EXPECTED_OCI_VERSION"
           docker run --rm mi-health-link:ci-test --help | grep -q "Mi Health Link Container Entrypoint"
           docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -e EXPECTED_PKG_VERSION="$EXPECTED_PKG_VERSION" \
             mi-health-link:ci-test python -c '
+          import os
           from importlib.resources import files
+          from pathlib import Path
           import mi_health_link
+          import mi_health_link.menstrual_replay
+          import mi_health_link.sleep_replay
           import segno
+          from elftools.elf.elffile import ELFFile
+          import unicorn
+
+          assert mi_health_link.__version__ == os.environ["EXPECTED_PKG_VERSION"], mi_health_link.__version__
           static = files("mi_health_link").joinpath("static")
           for asset in ("icon.png", "oauth-consent.html", "postgres_bootstrap.sql"):
               assert static.joinpath(asset).is_file(), f"missing {asset}"
-          print("smoke-test ok")
+
+          # Confirm open-source ARM64 emulator initializes cleanly under read-only/cap-drop=ALL
+          emu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
+          assert emu is not None and ELFFile is not None
+
+          # Confirm no APK or proprietary vendor .so is bundled in the image
+          forbidden_names = {"libmi-algo-menstrual.so", "libsleepquality.so"}
+          for root_dir in (Path("/opt/venv"), Path("/data")):
+              for path in root_dir.rglob("*"):
+                  assert path.suffix.lower() != ".apk", f"unexpected apk in image: {path}"
+                  assert path.name not in forbidden_names, f"unexpected vendor binary: {path}"
+          print("smoke-test ok:", mi_health_link.__version__)
           '
 
-  publish:
-    name: Publish Multi-Arch Image (GHCR)
-    needs: smoke-test
-    if: github.event_name != 'pull_request'
+      - name: Trivy container image vulnerability and secret scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: mi-health-link:ci-test
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  publish-candidate:
+    name: Publish & Verify Multi-Arch Candidate (sha-<short> only)
+    needs: [prepare, test, security-scan, build-and-smoke]
+    if: github.event_name != 'pull_request' && needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -69,8 +213,16 @@ jobs:
       packages: write
       attestations: write
       id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
       - uses: docker/setup-qemu-action@v3
 
@@ -83,39 +235,227 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
-
-      - name: Build and push multi-arch image
+      - name: Build and push immutable multi-arch candidate (sha tag only)
         id: push
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.candidate_tag }}
           build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
+            INSTALL_EXTRAS=menstrual-replay
+            VERSION=${{ needs.prepare.outputs.oci_version }}
             REVISION=${{ github.sha }}
+            CREATED=${{ github.event.head_commit.timestamp }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify dual-arch OCI manifest index and embedded attestations
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -eu
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --raw > /tmp/oci-index.json
+          python scripts/release_tools.py verify-manifest \
+            --digest "${DIGEST}" \
+            --manifest-file /tmp/oci-index.json \
+            --verify-raw-digest
+
+      - name: Smoke test published candidate pulled by immutable digest
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          EXPECTED_PKG_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          docker pull "${IMAGE}@${DIGEST}"
+          UID_OUT="$(docker run --rm --entrypoint id "${IMAGE}@${DIGEST}" -u)"
+          test "$UID_OUT" = "10001"
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -e EXPECTED_PKG_VERSION="$EXPECTED_PKG_VERSION" \
+            "${IMAGE}@${DIGEST}" python -c '
+          import os
+          import mi_health_link
+          import unicorn
+          from elftools.elf.elffile import ELFFile
+          assert mi_health_link.__version__ == os.environ["EXPECTED_PKG_VERSION"]
+          assert unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM) is not None
+          assert ELFFile is not None
+          print("published-digest-smoke ok:", mi_health_link.__version__)
+          '
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-name: ${{ needs.prepare.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+      - name: Build and verify GitHub Release notes and mi-health-link-update.json
+        if: needs.prepare.outputs.create_github_release == 'true'
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          PROMOTE_TAGS: ${{ needs.prepare.outputs.promote_tags }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          MARK_COMPATIBLE: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_update_compatible == true }}
+        run: |
+          set -eu
+          EXTRA_ARGS=""
+          if [ "${MARK_COMPATIBLE}" = "true" ]; then
+            EXTRA_ARGS="--mark-compatible"
+          fi
+          python scripts/release_tools.py build-release-assets \
+            --image "${IMAGE}" \
+            --digest "${DIGEST}" \
+            --expected-tag "${GITHUB_REF}" \
+            --promote-tags "${PROMOTE_TAGS}" \
+            --output-dir dist/release \
+            --owner "${GITHUB_REPOSITORY_OWNER}" \
+            ${EXTRA_ARGS}
+          python scripts/release_tools.py verify-update-manifest \
+            --manifest-file dist/release/mi-health-link-update.json \
+            --checksum-file dist/release/mi-health-link-update.json.sha256 \
+            --expected-version "${EXPECTED_VERSION}" \
+            --expected-image "${IMAGE}" \
+            --expected-digest "${DIGEST}"
+
+      - name: Upload verified release assets
+        if: needs.prepare.outputs.create_github_release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release/
+          retention-days: 7
+
+  promote-and-release:
+    name: Promote Tags & Publish GitHub Release
+    needs: [prepare, publish-candidate]
+    if: github.event_name != 'pull_request' && needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download verified release assets
+        if: needs.prepare.outputs.create_github_release == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release
+
+      - name: Promote non-latest target tags (preserving exact digest, attestations, and tag immutability)
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ needs.publish-candidate.outputs.digest }}
+          PROMOTE_TAGS: ${{ needs.prepare.outputs.promote_tags }}
+          IMMUTABLE_TAG: ${{ needs.prepare.outputs.immutable_tag }}
+        run: |
+          set -eu
+          for tag in ${PROMOTE_TAGS}; do
+            if [ "${tag}" = "latest" ]; then
+              continue
+            fi
+            if [ -n "${IMMUTABLE_TAG}" ] && [ "${tag}" = "${IMMUTABLE_TAG}" ]; then
+              if EXISTING="$(docker buildx imagetools inspect "${IMAGE}:${tag}" --format '{{.Manifest.Digest}}' 2>&1)"; then
+                if [ "${EXISTING}" != "${DIGEST}" ]; then
+                  echo "ERROR: refusing to overwrite immutable tag ${IMAGE}:${tag} (existing=${EXISTING}, candidate=${DIGEST})" >&2
+                  exit 1
+                fi
+                echo "Immutable tag ${IMAGE}:${tag} already points to ${DIGEST}; skipping duplicate push"
+                continue
+              elif ! printf '%s\n' "${EXISTING}" | grep -Eiq 'not found|manifest unknown'; then
+                echo "ERROR: failed to inspect ${IMAGE}:${tag}: ${EXISTING}" >&2
+                exit 1
+              fi
+            fi
+            docker buildx imagetools create --prefer-index=false \
+              --tag "${IMAGE}:${tag}" \
+              "${IMAGE}@${DIGEST}"
+            RESOLVED="$(docker buildx imagetools inspect "${IMAGE}:${tag}" --format '{{.Manifest.Digest}}')"
+            test "${RESOLVED}" = "${DIGEST}"
+          done
+
+      - name: Attest mi-health-link-update.json provenance
+        if: needs.prepare.outputs.is_stable == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/release/mi-health-link-update.json
+
+      - name: Publish GitHub Release and verifiable update manifest asset
+        if: needs.prepare.outputs.create_github_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_STABLE: ${{ needs.prepare.outputs.is_stable }}
+          UPDATE_LATEST: ${{ needs.prepare.outputs.update_latest }}
+        run: |
+          set -eu
+          if [ "${IS_STABLE}" = "true" ]; then
+            LATEST_FLAG="--latest=false"
+            if [ "${UPDATE_LATEST}" = "true" ]; then
+              LATEST_FLAG="--latest"
+            fi
+            if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+              gh release edit "${TAG_NAME}" \
+                --title "Mi Health Link v${VERSION}" \
+                --notes-file dist/release/release-notes.md \
+                --prerelease=false \
+                "${LATEST_FLAG}"
+              gh release upload "${TAG_NAME}" \
+                dist/release/mi-health-link-update.json \
+                dist/release/mi-health-link-update.json.sha256 \
+                --clobber
+            else
+              gh release create "${TAG_NAME}" \
+                dist/release/mi-health-link-update.json \
+                dist/release/mi-health-link-update.json.sha256 \
+                --title "Mi Health Link v${VERSION}" \
+                --notes-file dist/release/release-notes.md \
+                "${LATEST_FLAG}"
+            fi
+          else
+            if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+              gh release edit "${TAG_NAME}" \
+                --title "Mi Health Link v${VERSION}" \
+                --notes-file dist/release/release-notes.md \
+                --prerelease=true
+            else
+              gh release create "${TAG_NAME}" \
+                --title "Mi Health Link v${VERSION}" \
+                --notes-file dist/release/release-notes.md \
+                --prerelease
+            fi
+          fi
+
+      - name: Promote latest tag last (stable releases only)
+        if: needs.prepare.outputs.is_stable == 'true' && needs.prepare.outputs.update_latest == 'true'
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ needs.publish-candidate.outputs.digest }}
+        run: |
+          set -eu
+          docker buildx imagetools create --prefer-index=false \
+            --tag "${IMAGE}:latest" \
+            "${IMAGE}@${DIGEST}"
+          RESOLVED="$(docker buildx imagetools inspect "${IMAGE}:latest" --format '{{.Manifest.Digest}}')"
+          test "${RESOLVED}" = "${DIGEST}"

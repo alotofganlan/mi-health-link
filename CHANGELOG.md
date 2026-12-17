@@ -2,9 +2,30 @@
 
 本文件记录 `mi-health-link` 公开仓库的重要版本更新。
 
-## 未发布
+## v0.7.0 — 2026-12-15
 
-- 新增只读 MCP 工具 `get_user_profile`，可按需查询小米云个人资料、每日目标与当前活力三环。生日默认隐藏。
+<!-- auto-update: manual -->
+
+### 容器部署、发布治理与供应链安全
+
+- **多阶段生产容器镜像与一体化编排（`Dockerfile` / `docker-compose.yml` / `deploy/docker-entrypoint.sh`）**：
+  - 提供 `linux/amd64` 与 `linux/arm64` 双架构非 root（UID/GID `10001`）最小化镜像，支持只读根文件系统、`sync-loop` 周期增量同步守护进程、`/health` 健康检查与一键自托管 PostgreSQL 16 / Keycloak OAuth 2.1 编排。
+  - 修复 `Dockerfile` 构建阶段 `|| true` 掩盖依赖安装错误的问题，统一在 `set -eu` 下严格校验安装与清理步骤。
+  - **默认发布镜像预装开源 APK 回放依赖**：默认安装 `.[menstrual-replay]` 开源依赖（`unicorn`、`pyelftools`，双架构 manylinux wheel），**不包含任何 APK 或专有 `.so` 二进制**；用户仅需按需只读挂载自备合法 APK 并配置 `MI_HEALTH_MENSTRUAL_APK` 即可直接使用离线回放（核心 Python 包安装仍保持 `menstrual-replay` 为可选依赖，本地构建亦可通过 `INSTALL_EXTRAS=none` 跳过）。
+- **分通道发布策略与失败隔离（`.github/workflows/docker.yml` / `scripts/release_tools.py`）**：
+  - `main` 分支仅发布 `main` 与不可变 `sha-<short>` 镜像标签，不再更新 `latest` 或数字版本标签。
+  - 仅正式稳定版本标签（`vX.Y.Z`）在通过版本一致性校验、完整测试集、安全扫描、本地镜像冒烟测试、双架构清单校验、按 digest 回拉验证及构建来源证明（Attestation）后，才原子提升固定数字标签（`0.7.0`、`0.7`）并最后更新 `latest`，确保任意阶段失败都不会提前污染 `latest`。
+  - 正式发布自动生成 GitHub Release 说明，并附带可供升级器校验的清单资产 `mi-health-link-update.json`（及 `.sha256` 校验文件）；`auto_update` 默认严格关闭（`false`，需人工确认升级），仅在显式标记兼容且相对上一稳定版本无数据库迁移变更时才允许开启。
+- **CI 与镜像安全扫描（`.github/workflows/ci.yml` / `.github/workflows/docker.yml`）**：
+  - 新增 Trivy 文件系统/配置/凭据扫描与本地构建镜像漏洞扫描、`pip-audit` 依赖漏洞审计及 `bandit` Python 静态安全分析，全流程保持公共 Fork 安全（不依赖自定义 Secrets）。
+
+### 核心功能与数据质量改进
+
+- **小米账号终端扫码登录与设备诊断 CLI（`auth.py` / `cli.py`）**：默认提供终端二维码扫码登录（支持 `--password` 回退），并新增 `devices` 子命令查看绑定穿戴设备与皮肤温度能力。
+- **云端动态设备能力门控与睡眠节律前置门控（`device_capabilities.py` / `sleep_rhythm_gate.py`）**：根据绑定设备硬件能力自动跳过不支持的专属指标，避免无效拉取与噪音。
+- **完整免 Supabase 自托管 PostgreSQL 与本地 `stdio` MCP（`migrate_postgres.py` / `self_hosted_oauth.py`）**：支持 PostgreSQL 无损精度迁移、旧 Schema 兼容、唤醒触发器保留、自托管 OAuth 2.1 与内置 MCP 服务图标。
+- **只读个人资料与活力三环查询（`user_profile.py` / `mcp_server.py`）**：新增只读 MCP 工具 `get_user_profile`，按需查询小米云个人资料、每日目标与当前活力三环（不写入数据库，默认隐藏生日，仅在显式传入 `include_birth=true` 时返回）。
+- **运动与健康数据清洗（`workout_records.py` / `health_records.py` / `metric_mapping.py`）**：解析扩展运动指标（VO2 max、心率区间等），过滤非法零值/负值哨兵与 2010 年前时钟异常（同时保留合法海拔），默认将高密度睡眠计划传感器改为显式 opt-in。
 
 ## 2026-12-14 — 按需每日汇总报告（`get_daily_reports`）与 `get_sleep_summary` 云端日报优先接入
 
