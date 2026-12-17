@@ -3,7 +3,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Build wheel and install runtime dependencies into an isolated venv
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim AS builder
+FROM python:3.15-slim AS builder
 
 ARG INSTALL_EXTRAS="menstrual-replay"
 
@@ -37,7 +37,7 @@ RUN set -eu; \
 # -----------------------------------------------------------------------------
 # Stage 2: Minimal, hardened non-root runtime image
 # -----------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 ARG VERSION="0.7.0"
 ARG REVISION="unknown"
